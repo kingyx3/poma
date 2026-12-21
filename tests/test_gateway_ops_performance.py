@@ -35,7 +35,7 @@ def test_gateway_ops_workflow_delegates_to_python_runner() -> None:
     assert "IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS: 180" in workflow
     assert "IB_GATEWAY_MAX_TRADING_LOGIN_RESTARTS: 1" in workflow
     assert "IB_GATEWAY_IBKR_CHECK_TIMEOUT_SECONDS: 600" in workflow
-    assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 780" in workflow
+    assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 1500" in workflow
     assert "Resolve broker login secrets" in workflow
 
 
@@ -246,7 +246,8 @@ def test_gateway_ops_keeps_bounded_timeouts() -> None:
     workflow = _workflow()
     runner = _runner()
 
-    assert "timeout-minutes: 25" in workflow
+    assert "timeout-minutes: 50" in workflow
+    assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 1500" in workflow
     assert "IB_GATEWAY_2FA_APPROVAL_TIMEOUT_SECONDS: 300" in workflow
     assert "IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS: 180" in workflow
     assert "IB_GATEWAY_SOCKET_POLL_SECONDS: 5" in workflow
@@ -255,3 +256,20 @@ def test_gateway_ops_keeps_bounded_timeouts() -> None:
     assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS" in workflow
     assert "ibkr_check_timeout_seconds" in runner
     assert "timeout=runtime_repair_timeout_seconds" in runner
+
+def test_gateway_future_preview_validation_error_is_not_a_login_failure() -> None:
+    module = _load_gateway_runner()
+    reason, next_action = module.classify_non_retriable_ibkr_check(
+        "ibkr fail: API error: 10052: Invalid time in force:Empty, "
+        "market_data=received delayed tick; ibkr said: error 10089 requested market data "
+        "requires additional subscription"
+    )
+    assert "invalid time in force" in reason
+    assert "client preview" in next_action
+
+
+def test_gateway_socket_startup_does_not_consume_api_check_budget() -> None:
+    runner = _runner()
+    assert "timeout=min(ibkr_check_timeout_seconds, 300)" in runner
+    assert "hard_deadline += time.monotonic() - check_started" in runner
+    assert "ibkr-check-timeout" in runner

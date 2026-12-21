@@ -126,8 +126,8 @@ class FakeIB:
     def reqCurrentTime(self) -> str:  # noqa: N802
         return "2026-07-01T13:40:00Z"
 
-    def reqAllOpenOrders(self) -> None:  # noqa: N802
-        return None
+    def reqAllOpenOrders(self) -> list[FakeTrade]:  # noqa: N802
+        return self.open_trades
 
     def openTrades(self) -> list[FakeTrade]:  # noqa: N802
         return self.open_trades
@@ -163,6 +163,11 @@ class FakeIB:
         if self.current_market_data_type == 3 and contract.symbol in self.market_data_after_delayed_by_symbol:
             return self.market_data_after_delayed_by_symbol[contract.symbol]
         return self.market_data_by_symbol[contract.symbol]
+
+    def qualifyContracts(self, *contracts):  # noqa: N802, ANN201
+        for index, contract in enumerate(contracts, start=1):
+            contract.conId = index
+        return list(contracts)
 
     def reqMarketDataType(self, data_type: int) -> None:  # noqa: N802
         self.market_data_type_requests.append(data_type)

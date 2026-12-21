@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 APP_USER = "poma"
 IB_GATEWAY_DIR = Path("/opt/ibgateway")
-IB_GATEWAY_INSTALLER_URL = "https://download2.interactivebrokers.com/installers/ibgateway/stable-standalone/ibgateway-stable-standalone-linux-x64.sh"
-IBC_VERSION = "3.24.0"
+IB_GATEWAY_INSTALLER_URL = "https://download2.interactivebrokers.com/installers/ibgateway/latest-standalone/ibgateway-latest-standalone-linux-x64.sh"
+IBC_VERSION = "3.24.2"
+DEV_RECOVERY_IBC_VERSION = "3.24.2"
 IBC_DIR = Path("/opt/ibc")
 IBC_ZIP_URL = f"https://github.com/IbcAlpha/IBC/releases/download/{IBC_VERSION}/IBCLinux-{IBC_VERSION}.zip"
 IB_GATEWAY_RUNTIME_DIR = Path("/run/poma-ibgateway")
@@ -49,6 +53,9 @@ APT_TIMEOUT_SECONDS = 600
 DOWNLOAD_TIMEOUT_SECONDS = 600
 INSTALLER_TIMEOUT_SECONDS = 600
 NETWORK_RETRIES = 5
+DEV_DOWNLOAD_TIMEOUT_SECONDS = 120
+DEV_INSTALLER_TIMEOUT_SECONDS = 900
+MIN_GATEWAY_BUILD = 1051
 
 
 def _timeout_prefix(seconds: int) -> list[str]:
@@ -182,13 +189,41 @@ def has_gateway_artifacts() -> bool:
     return find_gateway_executable() is not None or bool(find_gateway_jars_dirs())
 
 
-def ensure_ib_gateway_installed() -> None:
+def installed_gateway_builds() -> set[int]:
+    return {
+        int(match.group(1))
+        for directory in find_gateway_jars_dirs()
+        for jar in directory.glob("*.jar")
+        if (match := re.fullmatch(r"(?:jts4launch|twslaunch)-(\d{4,5})\.jar", jar.name))
+    }
+
+
+def gateway_build_supported() -> bool:
+    builds = installed_gateway_builds()
+    return len(builds) == 1 and min(builds) >= MIN_GATEWAY_BUILD
+
+
+def require_supported_gateway() -> None:
+    builds = installed_gateway_builds()
+    print(f"GATEWAY_INSTALLED_BUILDS={','.join(map(str, sorted(builds))) or 'unknown'}", flush=True)
+    if not gateway_build_supported():
+        raise RuntimeError(
+            f"GATEWAY_API_COMPATIBILITY=unsupported; required build >= {MIN_GATEWAY_BUILD}. "
+            "Do not attempt authentication or arm cron with an obsolete Gateway."
+        )
+    print("GATEWAY_API_COMPATIBILITY=supported", flush=True)
+
+
+def ensure_ib_gateway_installed(*, recovery: bool = False) -> None:
     if has_gateway_artifacts():
         chown_recursive(IB_GATEWAY_DIR)
         return
     if IB_GATEWAY_DIR.exists():
         shutil.rmtree(IB_GATEWAY_DIR)
 
+    download_timeout = DEV_DOWNLOAD_TIMEOUT_SECONDS if recovery else DOWNLOAD_TIMEOUT_SECONDS
+    install_timeout = DEV_INSTALLER_TIMEOUT_SECONDS if recovery else INSTALLER_TIMEOUT_SECONDS
+    attempts = 1 if recovery else NETWORK_RETRIES
     print(f"Installing IB Gateway into {IB_GATEWAY_DIR}")
     IB_GATEWAY_DIR.mkdir(parents=True, exist_ok=True)
     fd, installer_name = tempfile.mkstemp(
@@ -204,9 +239,9 @@ def ensure_ib_gateway_installed() -> None:
                 "--connect-timeout",
                 "30",
                 "--max-time",
-                str(DOWNLOAD_TIMEOUT_SECONDS),
+                str(download_timeout),
                 "--retry",
-                "3",
+                "0" if recovery else "3",
                 "--retry-delay",
                 "5",
                 "--retry-all-errors",
@@ -214,7 +249,8 @@ def ensure_ib_gateway_installed() -> None:
                 "-o",
                 str(installer),
             ],
-            timeout_seconds=DOWNLOAD_TIMEOUT_SECONDS + 60,
+            timeout_seconds=download_timeout + 15,
+            attempts=attempts,
             context="IB Gateway installer download",
         )
         installer.chmod(0o700)
@@ -222,7 +258,7 @@ def ensure_ib_gateway_installed() -> None:
         # (e.g. when the installer cannot run unattended) can never hang the job.
         run(
             ["bash", str(installer), "-q", "-dir", str(IB_GATEWAY_DIR)],
-            timeout_seconds=INSTALLER_TIMEOUT_SECONDS,
+            timeout_seconds=install_timeout,
         )
     finally:
         installer.unlink(missing_ok=True)
@@ -232,16 +268,19 @@ def ensure_ib_gateway_installed() -> None:
             "IB Gateway installer completed but no executable or jars were found under "
             f"{IB_GATEWAY_DIR}"
         )
+    require_supported_gateway()
     chown_recursive(IB_GATEWAY_DIR)
 
 
-def ensure_ibc_installed() -> None:
+def ensure_ibc_installed(version: str = IBC_VERSION, *, recovery: bool = False) -> None:
     gatewaystart = IBC_DIR / "gatewaystart.sh"
     if gatewaystart.exists():
         chown_recursive(IBC_DIR)
         return
 
-    print(f"Installing IBC {IBC_VERSION} into {IBC_DIR}")
+    download_timeout = DEV_DOWNLOAD_TIMEOUT_SECONDS if recovery else DOWNLOAD_TIMEOUT_SECONDS
+    attempts = 1 if recovery else NETWORK_RETRIES
+    print(f"Installing IBC {version} into {IBC_DIR}")
     shutil.rmtree(IBC_DIR, ignore_errors=True)
     IBC_DIR.mkdir(parents=True, exist_ok=True)
     fd, zip_name = tempfile.mkstemp(prefix="ibc.", suffix=".zip", dir="/tmp")
@@ -255,17 +294,18 @@ def ensure_ibc_installed() -> None:
                 "--connect-timeout",
                 "30",
                 "--max-time",
-                str(DOWNLOAD_TIMEOUT_SECONDS),
+                str(download_timeout),
                 "--retry",
-                "3",
+                "0" if recovery else "3",
                 "--retry-delay",
                 "5",
                 "--retry-all-errors",
-                IBC_ZIP_URL,
+                f"https://github.com/IbcAlpha/IBC/releases/download/{version}/IBCLinux-{version}.zip",
                 "-o",
                 str(ibc_zip),
             ],
-            timeout_seconds=DOWNLOAD_TIMEOUT_SECONDS + 60,
+            timeout_seconds=download_timeout + 15,
+            attempts=attempts,
             context="IBC download",
         )
         run(["unzip", "-q", str(ibc_zip), "-d", str(IBC_DIR)], timeout_seconds=120)
@@ -280,12 +320,96 @@ def ensure_ibc_installed() -> None:
     chown_recursive(IBC_DIR)
 
 
+def verify_dev_recovery() -> bool:
+    if os.environ.get("POMA_DEV_GATEWAY_REFRESH") != "1":
+        return False
+    if socket.gethostname().split(".")[0] != "poma-dev-free-tier":
+        raise RuntimeError("DEV recovery refresh refused on non-DEV host")
+    env = Path("/opt/poma/.env").read_text()
+    if [line for line in env.splitlines() if line.startswith("TRADING_MODE=")] != ["TRADING_MODE=paper"]:
+        raise RuntimeError("DEV recovery refresh refused without verified paper configuration")
+    return True
+
+
+def preserve_and_refresh(path: Path, install, *, label: str, valid=None, retry_interrupted=False) -> bool:
+    """One reversible refresh only; never overwrite the pre-recovery installation."""
+    backup = path.with_name(path.name + ".poma-pre-recovery")
+    if path.is_symlink() or backup.is_symlink():
+        raise RuntimeError("runtime install or backup path is a symlink")
+    if backup.exists():
+        if not backup.is_dir():
+            raise RuntimeError("runtime backup is not a directory")
+        # Recover even if an earlier Actions run was interrupted mid-install.
+        if not path.is_dir() or (valid is not None and not valid()):
+            if path.exists():
+                shutil.rmtree(path)
+            backup.rename(path)
+            print(f"DEV_RUNTIME_REFRESH_{label}=interrupted_previous_install_restored", flush=True)
+            if not retry_interrupted:
+                return False
+        else:
+            print(f"DEV_RUNTIME_REFRESH_{label}=already_attempted", flush=True)
+            return False
+    if not path.exists():
+        install()
+        return True
+    if not path.is_dir():
+        raise RuntimeError("runtime install path is not a directory")
+    path.rename(backup)
+    try:
+        install()
+        if valid is not None and not valid():
+            raise RuntimeError("refreshed installation failed validation")
+    except Exception as exc:
+        print(f"DEV_RUNTIME_REFRESH_{label}_ERROR={type(exc).__name__}: {exc}", flush=True)
+        # Failed download/installer never leaves a missing or partial runtime.
+        if path.exists():
+            shutil.rmtree(path)
+        backup.rename(path)
+        print(f"DEV_RUNTIME_REFRESH_{label}=failed_previous_install_restored", flush=True)
+        return False
+    print(f"DEV_RUNTIME_REFRESH_{label}=previous_install_preserved", flush=True)
+    return True
+
+
+def refresh_dev_runtime() -> None:
+    if shutil.disk_usage("/opt").free < 2048 * 1024 * 1024:
+        print("DEV_RUNTIME_REFRESH=skipped_insufficient_disk", flush=True)
+        return
+    preserve_and_refresh(
+        IBC_DIR, lambda: ensure_ibc_installed(DEV_RECOVERY_IBC_VERSION, recovery=True), label="IBC",
+        valid=lambda: (IBC_DIR / "gatewaystart.sh").is_file() and (IBC_DIR / "IBC.jar").is_file(),
+    )
+    if not gateway_build_supported():
+        preserve_and_refresh(
+            IB_GATEWAY_DIR, lambda: ensure_ib_gateway_installed(recovery=True),
+            label="GATEWAY", valid=gateway_build_supported, retry_interrupted=True,
+        )
+    require_supported_gateway()
+    if os.environ.get("POMA_DEV_PRIVATE_DIALOG") == "1":
+        required = ("scrot", "tesseract", "xprop", "xwininfo", "xdotool")
+        if not all(shutil.which(tool) for tool in required):
+            result = run(
+                ["apt-get", "-o", "DPkg::Lock::Timeout=20", "install", "-y", "--no-install-recommends",
+                 "scrot", "tesseract-ocr", "tesseract-ocr-eng", "x11-utils", "xdotool"],
+                check=False, timeout_seconds=90,
+            )
+            print(f"DEV_RUNTIME_OCR_INSTALL_STATUS={result.returncode}", flush=True)
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--check-build"]:
+        require_supported_gateway()
+        return 0
+    refresh = verify_dev_recovery()
     stop_gateway_service()
     ensure_runtime_packages()
     ensure_app_user()
     ensure_runtime_dirs()
+    if refresh:
+        refresh_dev_runtime()
     ensure_ib_gateway_installed()
+    require_supported_gateway()
     ensure_ibc_installed()
     print("IB Gateway runtime artifacts, packages, and directories are repaired.")
     return 0

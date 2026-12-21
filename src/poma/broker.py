@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Protocol
 
-from ib_insync import IB, LimitOrder, MarketOrder, Stock, Trade
+from ib_async import IB, LimitOrder, MarketOrder, Order, Stock, Trade
 
 from poma.config import ExecutionPriceSource, OrderType, Settings, TradingMode
 from poma.execution_pricing import compute_spread_bps
@@ -25,7 +25,7 @@ from poma.models import (
 from poma.order_lifecycle import IDEMPOTENT_REPLAY_STATUS, ORDER_REF_PREFIX
 from poma.ucits_instruments import ucits_listing
 
-# ib_insync reports market data type as an int on the ticker/reqMarketDataType callback:
+# ib_async reports the actual market data type as an enum (or None until reported):
 # 1=live, 2=frozen, 3=delayed, 4=delayed-frozen. Only live/frozen reflect real-time prices:
 # frozen serves the last real-time quote when the market is closed and requires the same
 # entitlement as live, so a frozen tick proves real-time entitlement outside market hours.
@@ -119,7 +119,7 @@ class _MarketDataErrors:
 def _collect_market_data_errors(ib: IB) -> Iterator[_MarketDataErrors]:
     """Capture ``ib.errorEvent`` callbacks fired while a market data request is outstanding.
 
-    ib_insync logs these (e.g. error 354 "not subscribed", warning 10167 "delayed market data
+    ib_async logs these (e.g. error 354 "not subscribed", warning 10167 "delayed market data
     not available", 2103-2108 market data farm connection status) without raising, so a ticker
     that never receives a tick looks identical whether the account lacks entitlements, the data
     farm connection is down, or the request is merely still warming up. Surfacing the raw IBKR
@@ -155,6 +155,10 @@ def _permanent_connection_error(exc: Exception) -> bool:
             "two-factor",
             "2fa required",
             "read-only api",
+            "server version",
+            "minimum supported",
+            "unsupported version",
+            "protobuf",
         )
     )
 
@@ -198,6 +202,8 @@ def _connect_ib(
                 timeout=min(timeout, remaining),
             )
             ib.RequestTimeout = timeout
+            # Request refusals must not look like successful empty order/account results.
+            ib.RaiseRequestErrors = True
             ib.reqMarketDataType(LIVE_MARKET_DATA_TYPE)
             return ib
         except Exception as exc:  # noqa: BLE001 - fresh-socket retry before any order submission
@@ -422,8 +428,8 @@ def _request_execution_quote_market_data(
 def _resolve_stock_contracts(ib: IB, tickers: Sequence[str]) -> dict[str, Stock] | None:
     """Resolve each symbol to one US stock contract through SMART.
 
-    Returns ``None`` when resolution itself could not run (the caller then quotes by symbol, as
-    before). Otherwise a ticker missing from the result has no IBKR US stock definition at all.
+    Returns ``None`` when resolution itself could not run. Streaming requests in ib_async 3
+    require a qualified contract, so an unresolved ticker cannot be streamed.
     """
     qualify = getattr(ib, "qualifyContracts", None)
     if qualify is None:
@@ -431,7 +437,7 @@ def _resolve_stock_contracts(ib: IB, tickers: Sequence[str]) -> dict[str, Stock]
     contracts = {ticker: _stock_contract(ticker, "SMART") for ticker in tickers}
     try:
         qualify(*contracts.values())
-    except Exception:  # noqa: BLE001 - fall back to symbol quoting rather than blocking on lookup
+    except Exception:  # noqa: BLE001 - report inability to qualify, never stream an unqualified contract
         return None
     return {ticker: contract for ticker, contract in contracts.items() if getattr(contract, "conId", 0)}
 
@@ -444,6 +450,12 @@ class _MarketDataProbe:
     ticked_exchange: str | None
     realtime: bool
     soft_failure: bool
+
+
+def _reported_market_data_code(market_data: object) -> int | None:
+    reported = getattr(market_data, "marketDataType", None)
+    code = getattr(reported, "value", reported)
+    return code if isinstance(code, int) and code in MARKET_DATA_TYPE_NAMES else None
 
 
 def _probe_tick_evidence(market_data: object, data_type: int) -> bool:
@@ -488,20 +500,29 @@ def _probe_market_data(ib: IB, settings: Settings) -> _MarketDataProbe:
     ticked_code: int | None = None
     ticked_exchange: str | None = None
     with _collect_market_data_errors(ib) as errors:
+        resolved = _resolve_stock_contracts(ib, [symbol])
+        if resolved is None or symbol not in resolved:
+            return _MarketDataProbe(False, f"unable to qualify {symbol} market-data contract", None, None, False, False)
         for data_type in PROBE_MARKET_DATA_TYPE_LADDER:
             ib.reqMarketDataType(data_type)
             for exchange in settings.ibkr_market_data_exchange_list():
-                market_data = ib.reqMktData(_stock_contract(symbol, exchange), "", False, False)
+                market_data = ib.reqMktData(_stock_contract(symbol, exchange, resolved[symbol]), "", False, False)
                 step_wait = wait_seconds * (
                     DELAYED_PROBE_WAIT_MULTIPLIER if data_type in DELAYED_MARKET_DATA_TYPE_CODES else 1
                 )
                 ib.sleep(step_wait)
                 ib.cancelMktData(getattr(market_data, "contract"))  # noqa: B009
-                if _probe_tick_evidence(market_data, data_type):
-                    ticked_code = data_type
-                    ticked_exchange = exchange
-                    break
-            if ticked_code is not None:
+                reported = _reported_market_data_code(market_data)
+                if reported is not None and _probe_tick_evidence(market_data, reported):
+                    # IBKR may serve delayed data in response to a live request.
+                    if ticked_code is None or reported in REALTIME_MARKET_DATA_TYPE_CODES:
+                        ticked_code = reported
+                        ticked_exchange = exchange
+                    if reported in REALTIME_MARKET_DATA_TYPE_CODES:
+                        break
+            if ticked_code in REALTIME_MARKET_DATA_TYPE_CODES or (
+                ticked_code is not None and data_type in DELAYED_MARKET_DATA_TYPE_CODES
+            ):
                 break
         ib.reqMarketDataType(LIVE_MARKET_DATA_TYPE)
 
@@ -574,7 +595,12 @@ def probe_ibkr(settings: Settings, *, timeout: float = 20.0) -> IbkrHealth:
     ib = _connect_ib(settings, client_id=settings.ibkr_client_id + HEALTH_CLIENT_ID_OFFSET, timeout=timeout)
     try:
         accounts = [account for account in ib.managedAccounts() if account]
-        server_time = str(ib.reqCurrentTime())
+        if not accounts or (settings.ibkr_account and settings.ibkr_account not in accounts):
+            raise BrokerUnavailable("IBKR did not expose the configured account")
+        current_time = ib.reqCurrentTime()
+        if current_time is None:
+            raise BrokerUnavailable("IBKR server-time request was refused")
+        server_time = str(current_time)
         stock_positions = sum(1 for item in ib.portfolio() if item.contract.secType == "STK")
         trading_permissions_ok, trading_permissions_message = _probe_trading_permissions(ib, settings)
         if settings.execution_price_source == ExecutionPriceSource.IBKR:
@@ -763,7 +789,8 @@ class IbkrBroker:
             raise BrokerUnavailable(
                 f"configured IBKR_ACCOUNT={self.settings.ibkr_account} not in {accounts}"
             )
-        ib.reqCurrentTime()
+        if ib.reqCurrentTime() is None:
+            raise BrokerUnavailable("IBKR server-time request was refused")
         trading_ok, trading_message = _probe_trading_permissions(ib, self.settings)
         if not trading_ok:
             raise BrokerUnavailable(trading_message)
@@ -833,15 +860,18 @@ class IbkrBroker:
             account_mismatch = self.settings.ibkr_account and item.account != self.settings.ibkr_account
             if account_mismatch:
                 continue
-            market_value = float(item.marketValue)
             currency = str(getattr(item.contract, "currency", "") or USD_CURRENCY).upper()
             if currency != USD_CURRENCY:
                 ignored_currencies.add(currency)
                 continue
+            market_value = _parse_account_value(item.marketValue)
+            quantity = _parse_account_value(item.position)
+            if market_value is None or quantity is None:
+                raise BrokerUnavailable(f"IBKR returned an unset position value for {item.contract.symbol}")
             rows.append(
                 CurrentPosition(
                     ticker=item.contract.symbol.upper(),
-                    quantity=float(item.position),
+                    quantity=quantity,
                     market_value=market_value,
                 )
             )
@@ -1083,9 +1113,9 @@ class IbkrBroker:
             perm_id=getattr(trade.order, "permId", None),
         )
 
-    def _build_order(self, trade: ProposedTrade) -> MarketOrder | LimitOrder:
+    def _build_order(self, trade: ProposedTrade) -> Order:
         if self.settings.order_type == OrderType.MARKET:
-            order: MarketOrder | LimitOrder = MarketOrder(trade.side.value, abs(trade.quantity))
+            order: Order = MarketOrder(trade.side.value, abs(trade.quantity))
         else:
             if trade.limit_price is None:
                 raise ValueError(f"missing limit price for {trade.ticker}")
@@ -1125,7 +1155,8 @@ class IbkrBroker:
         ib = self._connect(deadline=deadline)
         try:
             self._assert_connected(ib)
-            ib.reqAllOpenOrders()
+            if ib.reqAllOpenOrders() is None:
+                raise BrokerUnavailable("IBKR open-order query was refused")
             ib.sleep(1.0)
             snapshots: list[OpenOrderSnapshot] = []
             for trade in ib.openTrades():
@@ -1137,6 +1168,8 @@ class IbkrBroker:
                 if self.settings.ibkr_account and account not in ("", self.settings.ibkr_account):
                     continue
                 status = trade.orderStatus
+                if status.filled is None or status.remaining is None:
+                    raise BrokerUnavailable("IBKR open-order quantity is unknown")
                 snapshots.append(
                     OpenOrderSnapshot(
                         order_ref=order_ref,
@@ -1200,7 +1233,7 @@ class IbkrBroker:
                     and any(message.startswith(f"{NO_SECURITY_DEFINITION_ERROR}:")
                             for message in errors.per_symbol.get(ticker, []))
                 ]
-                quotable = [ticker for ticker in unique_tickers if ticker not in unresolved]
+                quotable = [ticker for ticker in unique_tickers if ticker in (resolved or {})]
                 market_data_by_ticker = _request_execution_quote_market_data(
                     ib,
                     quotable,
@@ -1220,14 +1253,14 @@ class IbkrBroker:
                     for ticker, sample in market_data_by_ticker.items()
                 }
                 now = datetime.now(UTC)
-                for ticker in unresolved:
+                for ticker in set(unique_tickers) - set(quotable):
                     detail = _dedupe_messages(errors.per_symbol.get(ticker) or [])
                     quotes[ticker] = ExecutionQuote(
                         ticker=ticker,
                         source="ibkr",
                         retrieved_at_utc=now.isoformat(),
-                        broker_error="; ".join(detail) if detail else "symbol did not resolve via SMART/USD",
-                        contract_unresolved=True,
+                        broker_error="; ".join(detail) if detail else "IBKR contract qualification unavailable",
+                        contract_unresolved=ticker in unresolved,
                     )
             return quotes
         finally:
@@ -1241,7 +1274,8 @@ class IbkrBroker:
         ticker: str | None = None,
         side: OrderSide | None = None,
     ) -> Trade | None:
-        ib.reqAllOpenOrders()
+        if ib.reqAllOpenOrders() is None:
+            raise BrokerUnavailable("IBKR open-order query was refused")
         ib.sleep(1.0)
         account = self.settings.ibkr_account
         for trade in ib.openTrades():
@@ -1340,7 +1374,8 @@ class IbkrBroker:
         ib = self._connect()
         try:
             self._assert_connected(ib)
-            ib.reqAllOpenOrders()
+            if ib.reqAllOpenOrders() is None:
+                raise BrokerUnavailable("IBKR open-order query was refused")
             ib.sleep(1.0)
             for trade in ib.openTrades():
                 if str(getattr(trade.order, "orderRef", "") or "") == order_ref:
@@ -1410,7 +1445,7 @@ def _snapshot_from_trade(trade: Trade, *, ticker: str, side: OrderSide) -> OpenO
 def _request_account_values(ib: IB, account: str | None) -> Iterable[object]:
     """Return account balance rows from every IBKR cache exposed by the auth session.
 
-    IB Gateway/ib_insync can expose balances through account summary rows, account value
+    IB Gateway/ib_async can expose balances through account summary rows, account value
     rows populated by the authenticated session, or both. Querying both makes rebalances
     resilient to sessions where one cache is empty even though the authenticated account
     data is available.
@@ -1513,6 +1548,10 @@ def _probe_trading_permissions(ib: IB, settings: Settings) -> tuple[bool, str]:
     """Verify the current session can validate orders without transmitting a live order."""
     contract = Stock(TRADING_PERMISSION_PROBE_SYMBOL, "SMART", "USD")
     order = LimitOrder("BUY", 1, TRADING_PERMISSION_PROBE_LIMIT_PRICE)
+    # Gateway >=1051 no longer accepts the client library's empty default TIF
+    # (vendor error 10052). Use the same explicit, valid DAY TIF as real limit
+    # orders. This remains a what-if preview, never an executable order.
+    order.tif = "DAY"
     order.whatIf = True
     # IBKR rejects what-if orders with transmit=False (Error 321 "What-If order should have
     # transmit flag set to TRUE"); whatIf=True already guarantees nothing is ever executed.
@@ -1523,12 +1562,20 @@ def _probe_trading_permissions(ib: IB, settings: Settings) -> tuple[bool, str]:
         state = ib.whatIfOrder(contract, order)
     except Exception as exc:  # noqa: BLE001 - return the broker's readiness reason to ops/doctor
         detail = str(exc) or exc.__class__.__name__
+        if "10052" in detail or "invalid time in force" in detail.lower():
+            return False, (
+                "IBKR what-if preview request rejected (invalid time in force); check order encoding: " + detail
+            )
         return (
             False,
             "IBKR session is connected but not trading-enabled. "
             "Gateway may be logged in without Trading/Market Data permissions or another "
             f"primary trading session is active: {detail}",
         )
+    if state is None:
+        return False, "IBKR what-if order preview returned no result; trading permission not verified"
+    if getattr(state, "whatIfRefused", False):
+        return False, "IBKR what-if order preview refused; trading permission not verified"
     warning = str(getattr(state, "warningText", "") or "").strip()
     init_margin = str(getattr(state, "initMarginChange", "") or "").strip()
     detail_parts = [
@@ -1597,7 +1644,7 @@ def _valid_price(value: float | None) -> float | None:
         parsed = float(value)
     except (TypeError, ValueError):
         return None
-    if math.isnan(parsed) or parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         return None
     return parsed
 
@@ -1627,14 +1674,20 @@ def _execution_quote_from_market_data(
     tick_time = getattr(market_data, "time", None)
     tick_time_iso = tick_time.isoformat() if isinstance(tick_time, datetime) else None
     age_seconds = (retrieved_at - tick_time).total_seconds() if isinstance(tick_time, datetime) else None
-    market_data_type = MARKET_DATA_TYPE_NAMES.get(getattr(market_data, "marketDataType", None))
+    market_data_type = MARKET_DATA_TYPE_NAMES.get(_reported_market_data_code(market_data))
     broker_error = None
+    if market_data_type is None:
+        bid = ask = last = close = None
+        broker_error = "IBKR did not report the market data type"
+    elif market_data_type in {"frozen", "delayed_frozen"}:
+        bid = ask = last = close = None
+        broker_error = "Frozen market data is not executable"
     if age_seconds is None:
         # A farm-wide connectivity/entitlement problem fires without a per-symbol contract, so
         # every ticker in the batch falls back to the same general reason rather than reporting
         # nothing just because IBKR didn't attribute the error to this specific symbol.
         combined = _dedupe_messages(per_symbol_errors or general_errors)
-        broker_error = "; ".join(combined) if combined else None
+        broker_error = "; ".join(combined) if combined else broker_error
     return ExecutionQuote(
         ticker=ticker,
         source="ibkr",

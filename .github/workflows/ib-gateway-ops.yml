@@ -15,6 +15,10 @@ on:
         type: choice
         options: [status, restart, logs, app-logs, fix-app-docker-perms, verify-socket, verify-market-data, configure-paper, configure-live, clear-rebalance-state]
         default: status
+      send_private_gateway_dialog_on_failure:
+        description: DEV paper only - send one saveable diagnostic photo or safe refusal notice if configure fails.
+        type: boolean
+        default: false
       log_lines:
         description: Number of lines per log for logs/app-logs/status output.
         required: true
@@ -32,6 +36,12 @@ on:
         required: false
         type: number
         default: 200
+      send_private_gateway_dialog_on_failure:
+        required: false
+        type: boolean
+        # The DEV operator opted in to the private, verified modal crop in
+        # automated recovery. The runtime still refuses all non-DEV/paper use.
+        default: true
 
 permissions:
   contents: read
@@ -45,18 +55,19 @@ jobs:
   gateway-ops:
     name: IB Gateway ${{ inputs.action }} (${{ inputs.deploy_environment }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     environment: ${{ inputs.deploy_environment }}
     env:
       DEPLOY_ENVIRONMENT: ${{ inputs.deploy_environment }}
       INPUT_ACTION: ${{ inputs.action }}
       LOG_LINES: ${{ inputs.log_lines }}
+      SEND_PRIVATE_GATEWAY_DIALOG_ON_FAILURE: ${{ inputs.send_private_gateway_dialog_on_failure }}
       IB_GATEWAY_2FA_APPROVAL_TIMEOUT_SECONDS: 300
       IB_GATEWAY_SOCKET_POLL_SECONDS: 5
       IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS: 180
       IB_GATEWAY_MAX_TRADING_LOGIN_RESTARTS: 1
       IB_GATEWAY_IBKR_CHECK_TIMEOUT_SECONDS: 600
-      IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 780
+      IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 1500
       IBKR_LOGIN_ID: ${{ secrets.IBKR_LOGIN_ID }}
       IBKR_LOGIN_SECRET: ${{ secrets.IBKR_LOGIN_SECRET }}
       IBKR_LOGIN_ID_PAPER: ${{ secrets.IBKR_LOGIN_ID_PAPER }}
@@ -224,6 +235,7 @@ jobs:
             --command "sudo cat /opt/poma/state/rebalance_state.json 2>/dev/null || echo '(missing)'"
 
       - name: Run Gateway operation over IAP SSH
+        id: gateway_op
         if: ${{ inputs.action != 'logs' && inputs.action != 'app-logs' }}
         run: python3 ops/scripts/run_gateway_ops_workflow.py
 

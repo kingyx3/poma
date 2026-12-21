@@ -23,11 +23,33 @@ runs:
       run: |
         set -euo pipefail
         if [ -z "${BOT_TOKEN}" ] || [ -z "${CHAT_ID}" ]; then
-          echo "Telegram not configured (missing bot token or chat id); skipping notification."
+          echo "TELEGRAM_DELIVERY=not_configured (missing bot token or chat id)"
           exit 0
         fi
-        curl -fsS --max-time 15 \
-          "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-          --data-urlencode "chat_id=${CHAT_ID}" \
-          --data-urlencode "text=${MESSAGE}" >/dev/null \
-          || echo "Telegram notification failed (ignored)."
+        # The token is never placed in a command argument or printed on errors.
+        python3 - <<'PYCODE'
+        import json
+        import os
+        from urllib.parse import urlencode
+        from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        try:
+            request = Request(
+                "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/sendMessage",
+                data=urlencode({"chat_id": os.environ["CHAT_ID"], "text": os.environ["MESSAGE"]}).encode(),
+                method="POST",
+            )
+            with build_opener(NoRedirect()).open(request, timeout=15) as response:
+                payload = json.loads(response.read(65536))
+            result = payload.get("result", {})
+            delivered = payload.get("ok") is True and isinstance(result.get("message_id"), int)
+            if os.environ["CHAT_ID"].lstrip("-").isdigit():
+                delivered = delivered and str(result.get("chat", {}).get("id")) == os.environ["CHAT_ID"]
+            print("TELEGRAM_DELIVERY=" + ("confirmed" if delivered else "not_verified"))
+        except Exception:
+            print("TELEGRAM_DELIVERY=failed_safely")
+        PYCODE

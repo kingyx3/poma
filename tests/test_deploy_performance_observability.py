@@ -41,7 +41,7 @@ def test_deploy_workflow_bounds_expensive_steps() -> None:
 
     expected_snippets = (
         "timeout --kill-after=30s 2m python ops/scripts/render_env.py",
-        "timeout --kill-after=30s 2m pip install -e . -c constraints.txt",
+        "timeout --kill-after=30s 5m python -m pip install --only-binary=:all: -e . -c constraints.txt",
         "timeout --kill-after=30s 5m python ops/scripts/validate_data_provider.py",
         "timeout --kill-after=30s 2m gcloud config set project",
         "timeout --kill-after=30s 5m terraform -chdir=infra/gcp-free-tier init",
@@ -117,7 +117,10 @@ def test_deploy_polling_and_retries_are_bounded() -> None:
     assert "id poma >/dev/null 2>&1" in workflow
     assert "systemctl is-active --quiet docker" in workflow
     assert "systemctl is-enabled --quiet cron" in workflow
-    assert "sudo crontab -r -u poma" in workflow
+    assert "sudo crontab -r -u poma" not in workflow
+    assert "Verify POMA schedule paused across UID aliases" in upload_block
+    assert "--command 'sudo python3 - pause'" in upload_block
+    assert "< ops/scripts/gateway_schedule.py" in upload_block
     assert "sudo systemctl stop cron" in workflow
     assert "docker compose --env-file .compose.env -f docker-compose.vm.yml down --remove-orphans" in workflow
     assert "test -f /var/lib/cloud/instance/boot-finished" not in workflow
@@ -286,3 +289,16 @@ def test_dockerfile_uses_buildkit_pip_cache_mounts_and_constraints() -> None:
     # click must be pinned to the 8.1.x line: typer 0.12.3 is incompatible with click >=8.2,
     # which otherwise crashes every `poma` command in the built image at command-build time.
     assert "click==8.1.8" in constraints
+
+
+def test_deployment_validation_matches_runtime_python_and_requires_wheels() -> None:
+    workflow = DEPLOY_WORKFLOW.read_text(encoding="utf-8")
+    setup = workflow.index("Set up deployment validation Python")
+    install = workflow.index("Install deployment validation dependencies")
+    validate = workflow.index("Validate rendered runtime config")
+    assert setup < install < validate
+    assert "python-version: '3.11'" in workflow[setup:install]
+    assert "cache: pip" in workflow[setup:install]
+    assert "python -m pip install --only-binary=:all: -e . -c constraints.txt" in workflow[install:validate]
+    assert "python -m pip check" in workflow[install:validate]
+    assert "timeout --kill-after=30s 5m" in workflow[install:validate]

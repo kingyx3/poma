@@ -13,6 +13,12 @@ from poma.market_calendar import is_market_open, should_rebalance_now
 from poma.models import OrderSide, ProposedTrade
 
 
+class MissingQualificationIB(FakeIB):
+    """A broker that cannot qualify an instrument, unlike the quote-capable fake."""
+
+    qualifyContracts = None
+
+
 class QualifyingIB(FakeIB):
     """Simulate IBKR qualifying the exact USD contract to a conId."""
 
@@ -78,7 +84,7 @@ def test_live_usmc_order_fails_closed_on_broker_ambiguity(monkeypatch, kind: str
     monkeypatch.setattr("poma.market_calendar.is_market_open", lambda _calendar: True)
 
     if kind == "missing":
-        broker = FakeIB()
+        broker = MissingQualificationIB()
     else:
         class IncorrectIB(QualifyingIB):
             def qualifyContracts(self, *contracts):  # noqa: N802, ANN201
@@ -117,7 +123,7 @@ def test_live_replacement_places_usmc_only_on_qualified_contract(monkeypatch) ->
 
 
 def test_live_quote_requires_resolved_usmc_contract_not_symbol_fallback(monkeypatch) -> None:
-    fake = FakeIB(
+    fake = MissingQualificationIB(
         market_data_by_symbol={
             "USMC": FakeMarketData(
                 contract=FakeContract(symbol="USMC"),
@@ -170,7 +176,7 @@ def test_paper_usmc_order_uses_same_qualified_six_usd_contract_as_live(monkeypat
 
 def test_paper_usmc_order_cannot_submit_without_unique_contract_qualification(monkeypatch) -> None:
     monkeypatch.setattr("poma.market_calendar.is_market_open", lambda _calendar: True)
-    ib = FakeIB(connected=True)
+    ib = MissingQualificationIB(connected=True)
     broker = IbkrBroker(_paper())
     monkeypatch.setattr(broker, "_connect", lambda: ib)
     monkeypatch.setattr(broker, "_assert_ready_for_orders", lambda _ib: None)

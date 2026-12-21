@@ -24,6 +24,7 @@ from poma.execution_manager import ExecutionManager
 from poma.gateway_auth import RECOVERY_MESSAGES, AuthStatus, RecoveryEvent, probe_authentication
 from poma.health import check_ibkr, run_checks
 from poma.history import CapSnapshotHistory
+from poma.ibkr_recovery_probe import collect_recovery_checks
 from poma.journal import ExecutionJournal
 from poma.market_calendar import should_rebalance_now
 from poma.models import OrderResult, OrderSide, ProposedTrade, RebalancePlan
@@ -615,7 +616,25 @@ def ibkr_check() -> None:
     check = check_ibkr(settings)
     marker = "[green]ok[/green]" if check.ok else "[red]fail[/red]"
     console.print(f"ibkr {marker}: {check.detail}")
+    # Machine-readable fixed labels separate authenticated broker access,
+    # actual trading preview permission, and quote entitlement for GHA.
+    for name, result in check.evidence:
+        console.print(f"IBKR_CHECK_{name}={result}")
     if not check.ok:
+        raise typer.Exit(code=1)
+
+
+@app.command(name="ibkr-recovery-probe")
+@_serialized_command(skip_if_busy=False)
+def ibkr_recovery_probe() -> None:
+    """Verify the authenticated broker read paths without placing or changing orders."""
+    settings = get_settings()
+    if settings.trading_mode == TradingMode.DRY_RUN:
+        raise typer.Exit(code=1)
+    checks = collect_recovery_checks(settings)
+    for name, result in checks.items():
+        console.print(f"IBKR_RECOVERY_{name.upper()}={result}")
+    if any(result != "ok" for name, result in checks.items() if name != "client"):
         raise typer.Exit(code=1)
 
 

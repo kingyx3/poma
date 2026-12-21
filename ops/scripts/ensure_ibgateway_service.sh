@@ -136,7 +136,31 @@ fi
 ensure_runtime_config
 
 log "Starting IBC gatewaystart.sh -inline for IB Gateway/TWS API on port ${API_PORT}."
-(cd "${IBC_DIR}" && bash "${LAUNCHER}" -inline >>"${WRAPPER_LOG}" 2>&1) &
+# Component tracing may contain personal information. Keep ALL launcher output
+# in a private directory outside the normal diagnostics paths.
+if [ -d "${HOME}/ibc/private-dialog-logs" ]; then
+  export POMA_IBC_LOG_PATH="${HOME}/ibc/private-dialog-logs"
+  umask 077
+  LAUNCH_OUTPUT="${POMA_IBC_LOG_PATH}/launcher-output.log"
+  if [ -f "${POMA_IBC_LOG_PATH}/trace-next-launch" ]; then
+    # Both overrides must be present before enabling any trace mode.
+    grep -Fq 'LOG_PATH="${POMA_IBC_LOG_PATH:-/home/poma/ibc/logs}"' "${LAUNCHER}" || exit 1
+    grep -Fq 'IBC_INI="${POMA_IBC_INI:-/home/poma/ibc/config.ini}"' "${LAUNCHER}" || exit 1
+    rm -f "${POMA_IBC_LOG_PATH}/trace-next-launch"
+    export POMA_IBC_INI="${POMA_IBC_LOG_PATH}/trace.ini"
+    # Fail closed rather than start with a trace config in the ordinary log path.
+    if [ ! -s "${POMA_IBC_INI}" ]; then
+      exit 1
+    fi
+  else
+    rm -f "${POMA_IBC_LOG_PATH}/trace.ini"
+  fi
+  : >"${POMA_IBC_LOG_PATH}/launch-started"
+  : >"${LAUNCH_OUTPUT}"
+else
+  LAUNCH_OUTPUT="${WRAPPER_LOG}"
+fi
+(cd "${IBC_DIR}" && bash "${LAUNCHER}" -inline >>"${LAUNCH_OUTPUT}" 2>&1) &
 launcher_pid="$!"
 deadline=$((SECONDS + HOLD_SECONDS))
 
@@ -183,4 +207,9 @@ if ! grep -q '_STARTUP_GRACE_STAGES' "${DIAG}" || \
 fi
 
 systemctl daemon-reload
-systemctl enable --now ibgateway
+if [ "${POMA_GATEWAY_DEFER_START:-0}" = 1 ]; then
+  systemctl enable ibgateway
+else
+  systemctl enable --now ibgateway
+fi
+
