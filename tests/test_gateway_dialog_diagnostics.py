@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -18,6 +19,8 @@ class GatewayDialogTests(unittest.TestCase):
             "Check your IBKR mobile app to approve the login": "mobile_authentication_hint",
             "System maintenance": "broker_maintenance",
             "Unable to connect to the server": "network_or_broker_connection",
+            "Cannot connect to IBKR": "network_or_broker_connection",
+            "SSL handshake error": "tls_or_certificate_error",
             "Authentication failed": "login_rejected_unspecified",
             "Authenticating (trying for another 12 seconds)...": "login_in_progress",
             "Paper Log In": "login_screen",
@@ -43,14 +46,49 @@ class GatewayDialogTests(unittest.TestCase):
             return CompletedProcess(args, 0, "Incorrect password DU1234567", "")
 
         run.side_effect = simulate
-        self.assertEqual(diag.sample_dialog(), "credentials_rejected")
+        self.assertEqual(diag.sample_dialog().category, "credentials_rejected")
         self.assertEqual(len(seen), 1)
         self.assertFalse(seen[0].exists())
 
     @patch.object(diag.subprocess, "run")
     def test_capture_failure_does_not_return_raw_output(self, run):
         run.return_value = CompletedProcess(["scrot"], 1, b"private data", b"private error")
-        self.assertEqual(diag.sample_dialog(), "screen_capture_failed")
+        self.assertEqual(diag.sample_dialog(), diag.DialogSample("screen_capture_failed"))
+
+    @patch.object(diag.subprocess, "run")
+    def test_unknown_focused_dialog_tries_sparse_full_screen(self, run):
+        calls = []
+
+        def simulate(args, **kwargs):
+            calls.append(args)
+            if args[0] == "scrot":
+                Path(args[-1]).write_bytes(b"private screenshot")
+                return CompletedProcess(args, 0, b"", b"")
+            text = "Private account DU1234567" if args[-1] == "6" else "Server warning: please try again"
+            return CompletedProcess(args, 0, text, "")
+
+        run.side_effect = simulate
+        sample = diag.sample_dialog()
+        self.assertEqual(sample.category, "unclassified")
+        self.assertEqual(sample.hints, ("account", "confirmation", "server", "timeout"))
+        self.assertNotIn("DU1234567", repr(sample))
+        self.assertEqual(sample.text_status, "readable")
+        self.assertIn("-u", calls[0])
+        self.assertEqual(calls[1][-1], "6")
+        self.assertNotIn("-u", calls[2])
+        self.assertEqual(calls[3][-1], "11")
+
+    def test_build_is_inferred_from_vendor_jars_not_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jars = root / "1019" / "jars"
+            jars.mkdir(parents=True)
+            for name in ("jts4launch-1045.jar", "twslaunch-1045.jar", "other-1019.jar"):
+                (jars / name).touch()
+            launcher = root / "gatewaystart.sh"
+            launcher.write_text("TWS_MAJOR_VRSN=1019\n")
+            self.assertEqual(diag.installed_gateway_builds(root), (1045,))
+            self.assertEqual(diag.launcher_version_label(launcher), "1019")
 
 
 if __name__ == "__main__":
