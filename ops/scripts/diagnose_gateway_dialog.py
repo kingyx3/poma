@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 # Only these fixed labels may leave the VM. Never emit OCR text, arbitrary window
 # titles, credentials, screenshots, subprocess output or account identifiers.
@@ -30,15 +31,74 @@ DIALOG_PATTERNS = (
      r"(?:mobile|ibkr app|ib key).{0,60}(?:approve|confirm|authenticate|notification)|"
      r"second[- ]factor authentication|two[- ]factor authentication|verification code"),
     ("broker_maintenance", r"(?:scheduled|system|server) maintenance|service (?:is )?temporarily unavailable"),
-    ("network_or_broker_connection", r"(?:unable|failed|cannot|could not) to (?:connect|reach)|"
+    ("network_or_broker_connection", r"(?:unable|failed) to (?:connect|reach)|"
+     r"(?:cannot|can't|could not) (?:connect|reach)|"
      r"connection (?:failed|refused|timed out|lost)|network (?:error|unavailable)|"
-     r"(?:server|connection) (?:is )?unreachable|check your (?:internet|network)"),
+     r"(?:server|connection) (?:is )?unreachable|check your (?:internet|network)|"
+     r"no (?:internet|network|connection to (?:the )?server)|could not establish.{0,20}connection|"
+     r"connection (?:to |with ).{0,40}(?:failed|unavailable|timed out)"),
+    ("tls_or_certificate_error", r"(?:ssl|tls).{0,50}(?:error|failed|failure|exception)|"
+     r"certificate.{0,40}(?:invalid|expired|error|untrusted)|secure connection.{0,40}(?:failed|error)"),
     ("login_rejected_unspecified", r"(?:login|log in|authentication|logon) (?:has )?"
      r"(?:failed|denied|rejected|timed out)|unable to (?:log in|login|authenticate)"),
     ("login_in_progress", r"authenticating|connecting to (?:server|ibkr)|logging in"),
     ("login_screen", r"paper log\s*in|live log\s*in|(?:user\s*name|password).{0,80}log\s*in"),
 )
 TRANSIENT_CATEGORIES = {"login_in_progress", "login_screen", "unclassified"}
+
+# Labels are literal diagnostic concepts, not extracted words. No OCR text, numeric
+# codes, user-entered data or arbitrary strings are printed, even for an unknown modal.
+HINT_PATTERNS = (
+    ("authentication", r"\b(?:authentication|authenticating|login|log in|logon)\b"),
+    ("network", r"\b(?:network|internet|connect|connecting|connection|connectivity)\b"),
+    ("server", r"\b(?:server|servers|host|service)\b"),
+    ("tls", r"\b(?:ssl|tls|certificate|certificates|secure connection)\b"),
+    ("timeout", r"\b(?:timeout|timed out|time out|retry|try again)\b"),
+    ("failure", r"\b(?:error|failed|failure|exception|denied|unavailable|unable)\b"),
+    ("version", r"\b(?:version|build|upgrade|update|outdated)\b"),
+    ("credentials", r"\b(?:password|username|user name|credential|credentials)\b"),
+    ("session", r"\b(?:session|sessions|logged in|logout|log out)\b"),
+    ("account", r"\b(?:account|accounts|restricted|locked|disabled)\b"),
+    ("approval", r"\b(?:approval|approve|mobile|verification|authenticate|security code|ib key)\b"),
+    ("agreement", r"\b(?:disclaimer|agreement|acknowledge|accept|consent|terms)\b"),
+    ("maintenance", r"\b(?:maintenance|system reset|temporarily)\b"),
+    ("configuration", r"\b(?:configuration|settings|proxy|permission|permissions|api|port)\b"),
+    ("paper", r"\b(?:paper|simulated)\b"),
+    ("confirmation", r"\b(?:ok|cancel|continue|close|confirm|warning|message)\b"),
+)
+
+
+class DialogSample(NamedTuple):
+    category: str
+    hints: tuple[str, ...] = ()
+    text_status: str = "not_read"
+
+
+def summarize_ocr(ocr_text: str) -> DialogSample:
+    normalized = " ".join(ocr_text.casefold().split())
+    hints = tuple(label for label, pattern in HINT_PATTERNS if re.search(pattern, normalized))
+    words = len(re.findall(r"\b[a-z]{2,}\b", normalized))
+    status = "empty" if words == 0 else "sparse" if words < 5 else "readable"
+    return DialogSample(classify_dialog(ocr_text), hints, status)
+
+
+def installed_gateway_builds(root: Path = Path("/opt/ibgateway")) -> tuple[int, ...]:
+    """Use vendor launcher JAR names, not the IBC synthetic directory label."""
+    builds = set()
+    for jars in root.glob("**/jars"):
+        for jar in jars.glob("*.jar"):
+            match = re.fullmatch(r"(?:jts4launch|twslaunch)-(\d{4,5})\.jar", jar.name)
+            if match and jar.is_file():
+                builds.add(int(match.group(1)))
+    return tuple(sorted(builds))
+
+
+def launcher_version_label(path: Path = Path("/opt/ibc/gatewaystart.sh")) -> str:
+    try:
+        match = re.search(r"(?m)^TWS_MAJOR_VRSN=(\d{4,5})\s*$", path.read_text(errors="replace"))
+        return match.group(1) if match else "unknown"
+    except OSError:
+        return "unavailable"
 
 
 def classify_dialog(ocr_text: str) -> str:
@@ -49,9 +109,9 @@ def classify_dialog(ocr_text: str) -> str:
     return "unclassified"
 
 
-def api_listening() -> bool:
+def api_listening(port: int = 7497) -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", 7497), timeout=2):
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
             return True
     except OSError:
         return False
@@ -78,26 +138,47 @@ def schedule_status() -> str:
         return "unavailable"
 
 
-def sample_dialog() -> str:
+def sample_dialog() -> DialogSample:
     """Keep the screenshot in a private temporary directory on the VM only."""
     env = {**os.environ, "DISPLAY": ":99", "OMP_THREAD_LIMIT": "1"}
     try:
         with tempfile.TemporaryDirectory(prefix="poma-gateway-dialog-") as directory:
-            screenshot = Path(directory) / "screen.png"
-            capture = subprocess.run(
-                ["scrot", "-z", str(screenshot)], env=env, capture_output=True, timeout=10, check=False,
+            samples = []
+            captured = False
+            # First inspect the focused window as a text block, then the whole display
+            # as sparse text if the first pass is inconclusive. Both files stay local.
+            for mode, args, psm in (("focused", ["-u"], "6"), ("screen", [], "11")):
+                screenshot = Path(directory) / f"{mode}.png"
+                capture = subprocess.run(
+                    ["scrot", "-z", *args, str(screenshot)], env=env, capture_output=True, timeout=8, check=False,
+                )
+                if capture.returncode != 0 or not screenshot.is_file():
+                    continue
+                captured = True
+                try:
+                    ocr = subprocess.run(
+                        ["tesseract", str(screenshot), "stdout", "-l", "eng", "--psm", psm],
+                        env=env, capture_output=True, text=True, errors="replace", timeout=12, check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+                if ocr.returncode != 0:
+                    continue
+                sample = summarize_ocr(ocr.stdout)
+                samples.append(sample)
+                if sample.category not in TRANSIENT_CATEGORIES:
+                    return sample
+            if not samples:
+                return DialogSample("ocr_failed" if captured else "screen_capture_failed")
+            hints = tuple(sorted({hint for sample in samples for hint in sample.hints}))
+            statuses = {sample.text_status for sample in samples}
+            text_status = "readable" if "readable" in statuses else "sparse" if "sparse" in statuses else "empty"
+            category = next(
+                (sample.category for sample in samples if sample.category != "unclassified"), "unclassified",
             )
-            if capture.returncode != 0 or not screenshot.is_file():
-                return "screen_capture_failed"
-            ocr = subprocess.run(
-                ["tesseract", str(screenshot), "stdout", "-l", "eng", "--psm", "11"],
-                env=env, capture_output=True, text=True, errors="replace", timeout=25, check=False,
-            )
-            if ocr.returncode != 0:
-                return "ocr_failed"
-            return classify_dialog(ocr.stdout)
+            return DialogSample(category, hints, text_status)
     except (OSError, subprocess.TimeoutExpired):
-        return "capture_or_ocr_unavailable"
+        return DialogSample("capture_or_ocr_unavailable")
 
 
 def main() -> int:
@@ -106,10 +187,21 @@ def main() -> int:
     print(f"vm_available_memory_mib={memory}", flush=True)
     print(f"vm_disk_free_mib={shutil.disk_usage('/').free // (1024 * 1024)}", flush=True)
     print(f"poma_schedule={schedule_status()}", flush=True)
+    builds = installed_gateway_builds()
+    label = launcher_version_label()
+    print(f"gateway_jar_builds={','.join(map(str, builds)) or 'unknown'}", flush=True)
+    print(f"ibc_launcher_version_label={label} (may be a synthetic directory label)", flush=True)
+    if len(builds) == 1 and label.isdigit() and int(label) != builds[0]:
+        print("gateway_launcher_label_mismatch=yes", flush=True)
     listening = api_listening()
     print(f"ibkr_api_tcp_listening={'yes' if listening else 'no'} (not authentication proof)", flush=True)
     if listening:
         print("GATEWAY_DIALOG_CATEGORY=api_socket_open_verify_authenticated_readiness", flush=True)
+        return 0
+    alternative_ports = [port for port in (4001, 4002) if api_listening(port)]
+    print(f"gateway_alternative_tcp_ports={','.join(map(str, alternative_ports)) or 'none'}", flush=True)
+    if alternative_ports:
+        print("GATEWAY_DIALOG_CATEGORY=alternate_api_socket_open_verify_port_configuration", flush=True)
         return 0
     if not shutil.which("scrot") or not shutil.which("tesseract"):
         print("GATEWAY_DIALOG_CATEGORY=ocr_tools_missing", flush=True)
@@ -126,8 +218,11 @@ def main() -> int:
         if current_memory is None or current_memory < 128:
             print("GATEWAY_DIALOG_CATEGORY=insufficient_available_memory_for_ocr", flush=True)
             return 0
-        category = sample_dialog()
+        sample = sample_dialog()
+        category = sample.category
         print(f"gateway_dialog_sample_{attempt}={category}", flush=True)
+        print(f"gateway_dialog_sample_{attempt}_ocr_text={sample.text_status}", flush=True)
+        print(f"gateway_dialog_sample_{attempt}_hints={','.join(sample.hints) or 'none'}", flush=True)
         if category not in TRANSIENT_CATEGORIES or attempt == 3:
             print(f"GATEWAY_DIALOG_CATEGORY={category}", flush=True)
             return 0
