@@ -237,11 +237,11 @@ def main() -> int:
                 photo_status = "capture_failed_safely"
         elif args.photo:
             photo_status = "destination_not_verified_private"
-        if not any(ports.values()) and memory is not None and memory >= 128:
-            if shutil.which("scrot") and shutil.which("tesseract"):
-                sample = dialog.sample_dialog()
-                print(f"INCIDENT_OCR_CATEGORY={sample.category}", flush=True)
-                print(f"INCIDENT_OCR_HINTS={','.join(sample.hints) or 'none'}", flush=True)
+        if (not any(ports.values()) and memory is not None and memory >= 128
+                and shutil.which("scrot") and shutil.which("tesseract")):
+            sample = dialog.sample_dialog()
+            print(f"INCIDENT_OCR_CATEGORY={sample.category}", flush=True)
+            print(f"INCIDENT_OCR_HINTS={','.join(sample.hints) or 'none'}", flush=True)
     print(f"INCIDENT_PRIVATE_PHOTO={photo_status}", flush=True)
     network = connectivity()
     for label, status in sorted(network.items()):
