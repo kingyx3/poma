@@ -35,7 +35,7 @@ def test_gateway_ops_workflow_delegates_to_python_runner() -> None:
     assert "IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS: 180" in workflow
     assert "IB_GATEWAY_MAX_TRADING_LOGIN_RESTARTS: 1" in workflow
     assert "IB_GATEWAY_IBKR_CHECK_TIMEOUT_SECONDS: 600" in workflow
-    assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 780" in workflow
+    assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 1500" in workflow
     assert "Resolve broker login secrets" in workflow
 
 
@@ -246,7 +246,8 @@ def test_gateway_ops_keeps_bounded_timeouts() -> None:
     workflow = _workflow()
     runner = _runner()
 
-    assert "timeout-minutes: 25" in workflow
+    assert "timeout-minutes: 50" in workflow
+    assert "IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 1500" in workflow
     assert "IB_GATEWAY_2FA_APPROVAL_TIMEOUT_SECONDS: 300" in workflow
     assert "IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS: 180" in workflow
     assert "IB_GATEWAY_SOCKET_POLL_SECONDS: 5" in workflow

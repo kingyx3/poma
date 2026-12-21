@@ -38,3 +38,35 @@ class TestSchedule(TestCase):
             ):
                 schedule.enable("paper")
             assert spool == {"ubuntu": [OTHER, CRON, RECONCILE], "poma": []}
+
+    def test_live_enable_refuses_without_explicit_authorization(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("TRADING_MODE=live\nALLOW_LIVE_TRADING=false\n")
+            with (
+                patch.object(schedule, "APP_DIR", root),
+                patch.object(schedule, "pause") as pause,
+                patch.object(schedule, "write_cron") as write,
+                self.assertRaisesRegex(RuntimeError, "explicit live trading authorization"),
+            ):
+                schedule.enable("live")
+            pause.assert_called_once()
+            write.assert_not_called()
+
+    def test_paper_enable_refuses_live_mode(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("TRADING_MODE=live\nALLOW_LIVE_TRADING=true\n")
+            with (
+                patch.object(schedule, "APP_DIR", root),
+                patch.object(schedule, "pause") as pause,
+                patch.object(schedule, "write_cron") as write,
+                self.assertRaisesRegex(RuntimeError, "mode does not match"),
+            ):
+                schedule.enable("paper")
+            pause.assert_called_once()
+            write.assert_not_called()

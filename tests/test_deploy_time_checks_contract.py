@@ -47,7 +47,10 @@ def test_live_schedule_is_installed_only_after_authenticated_readiness():
     enable = runner.index('Enable authenticated live schedule')
     readiness = runner.rindex('readiness = api_ready(mode, required=True)')
     assert readiness < runner.index('if readiness != 0:', readiness) < enable
-    assert 'ALLOW_LIVE_TRADING=true' in runner[enable:]
+    assert 'schedule("live")' in runner[enable:]
+    scheduler = (REPO_ROOT / "ops/scripts/gateway_schedule.py").read_text()
+    assert '"ALLOW_LIVE_TRADING=true"' in scheduler
+    assert "Live schedule requires explicit live trading authorization" in scheduler
 
 
 def test_paper_schedule_requires_gateway_readiness_and_auto_deploy_configures_it():
@@ -58,5 +61,9 @@ def test_paper_schedule_requires_gateway_readiness_and_auto_deploy_configures_it
     gate = runner.index("if readiness != 0:", ready)
     schedule = runner.index("Enable authenticated paper schedule", gate)
     assert paper < ready < gate < schedule
-    assert "sudo -u poma crontab /opt/poma/ops/cron/poma.cron" in runner[schedule:]
+    assert 'schedule("paper")' in runner[schedule:]
+    assert gate < runner.index("Read-only account and reconciliation API audit", gate) < schedule
+    scheduler = (REPO_ROOT / "ops/scripts/gateway_schedule.py").read_text()
+    assert 'APP_DIR / "ops/cron/poma.cron"' in scheduler
+    assert "write_cron(canonical" in scheduler
     assert "gateway_required=true" in auto[auto.index('if [ "${deploy_required}" = "true" ]; then'): ]
