@@ -12,10 +12,16 @@ inputs:
     description: Message text (prefix it with POMA[<env>] for reference).
     required: true
 
+outputs:
+  delivery:
+    description: Fixed, credential-free delivery status.
+    value: ${{ steps.send.outputs.delivery }}
+
 runs:
   using: composite
   steps:
-    - shell: bash
+    - id: send
+      shell: bash
       env:
         BOT_TOKEN: ${{ inputs.bot_token }}
         CHAT_ID: ${{ inputs.chat_id }}
@@ -24,6 +30,7 @@ runs:
         set -euo pipefail
         if [ -z "${BOT_TOKEN}" ] || [ -z "${CHAT_ID}" ]; then
           echo "TELEGRAM_DELIVERY=not_configured (missing bot token or chat id)"
+          echo "delivery=not_configured" >> "${GITHUB_OUTPUT}"
           exit 0
         fi
         # The token is never placed in a command argument or printed on errors.
@@ -49,7 +56,10 @@ runs:
             delivered = payload.get("ok") is True and isinstance(result.get("message_id"), int)
             if os.environ["CHAT_ID"].lstrip("-").isdigit():
                 delivered = delivered and str(result.get("chat", {}).get("id")) == os.environ["CHAT_ID"]
-            print("TELEGRAM_DELIVERY=" + ("confirmed" if delivered else "not_verified"))
+            delivery = "confirmed" if delivered else "not_verified"
         except Exception:
-            print("TELEGRAM_DELIVERY=failed_safely")
+            delivery = "failed_safely"
+        print("TELEGRAM_DELIVERY=" + delivery)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write("delivery=" + delivery + "\n")
         PYCODE
