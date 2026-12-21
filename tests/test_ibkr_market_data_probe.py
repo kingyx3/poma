@@ -83,6 +83,11 @@ class FakeIB:
     def whatIfOrder(self, *_args, **_kwargs):  # noqa: N802, ANN201 - ib_insync shape
         return FakeWhatIfState()
 
+    def qualifyContracts(self, *contracts):  # noqa: N802, ANN201
+        for index, contract in enumerate(contracts, start=1):
+            contract.conId = index
+        return list(contracts)
+
     def reqMarketDataType(self, data_type: int) -> None:  # noqa: N802
         self.market_data_type_requests.append(data_type)
         self.current_market_data_type = data_type
@@ -421,3 +426,15 @@ def test_check_ibkr_reports_realtime_entitlement_verdict_on_success(
     assert check.ok is True
     assert "market_data_type=live" in check.detail
     assert "realtime_entitlement=yes" in check.detail
+
+
+def test_delayed_response_to_live_request_never_proves_realtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_market_open(monkeypatch, True)
+    fake_ib = FakeIB(
+        market_data_by_type={1: _aapl(bid=200.0, ask=200.2, time=datetime.now(UTC), marketDataType=3)}
+    )
+    monkeypatch.setattr("poma.broker.IB", lambda: fake_ib)
+    health = probe_ibkr(_settings(monkeypatch, REQUIRE_LIVE_EXECUTION_QUOTES="true"))
+    assert not health.market_data_ok
+    assert not health.market_data_realtime
+    assert health.market_data_type == "delayed"

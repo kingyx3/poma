@@ -100,8 +100,8 @@ def send_photo(token: str, chat_id: str, photo: bytes) -> bool:
     pieces = []
     for key, value in (
         ("chat_id", chat_id),
-        ("caption", "POMA DEV · opt-in Gateway diagnostic. Verified Gateway dialog only; do not share credentials."),
-        ("protect_content", "true"),
+        ("caption", "POMA DEV · verified Gateway dialog. Check for sensitive details before sharing."),
+        ("protect_content", "false"),
     ):
         pieces.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode())
     pieces.append(
@@ -327,3 +327,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

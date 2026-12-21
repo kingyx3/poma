@@ -37,6 +37,20 @@ class IncidentReportTests(unittest.TestCase):
     def test_socket_summary_has_no_addresses_or_pids(self, _run):
         self.assertEqual(report.socket_state_counts(), {"4001:ESTAB": 1})
 
+    def test_gateway_version_validation_rejects_retired_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jars = Path(directory) / "jars"
+            jars.mkdir()
+            old = jars / "jts4launch-1045.jar"
+            old.touch()
+            with patch.object(repair, "IB_GATEWAY_DIR", Path(directory)):
+                self.assertFalse(repair.gateway_build_supported())
+                with self.assertRaisesRegex(RuntimeError, "unsupported"):
+                    repair.require_supported_gateway()
+                old.unlink()
+                (jars / "jts4launch-1053.jar").touch()
+                self.assertTrue(repair.gateway_build_supported())
+
     def test_runtime_refresh_preserves_previous_and_skips_repeated_attempts(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ibc"

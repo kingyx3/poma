@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 APP_USER = "poma"
 IB_GATEWAY_DIR = Path("/opt/ibgateway")
-IB_GATEWAY_INSTALLER_URL = "https://download2.interactivebrokers.com/installers/ibgateway/stable-standalone/ibgateway-stable-standalone-linux-x64.sh"
-IBC_VERSION = "3.24.0"
+IB_GATEWAY_INSTALLER_URL = "https://download2.interactivebrokers.com/installers/ibgateway/latest-standalone/ibgateway-latest-standalone-linux-x64.sh"
+IBC_VERSION = "3.24.2"
 DEV_RECOVERY_IBC_VERSION = "3.24.2"
 IBC_DIR = Path("/opt/ibc")
 IBC_ZIP_URL = f"https://github.com/IbcAlpha/IBC/releases/download/{IBC_VERSION}/IBCLinux-{IBC_VERSION}.zip"
@@ -52,7 +54,8 @@ DOWNLOAD_TIMEOUT_SECONDS = 600
 INSTALLER_TIMEOUT_SECONDS = 600
 NETWORK_RETRIES = 5
 DEV_DOWNLOAD_TIMEOUT_SECONDS = 120
-DEV_INSTALLER_TIMEOUT_SECONDS = 240
+DEV_INSTALLER_TIMEOUT_SECONDS = 900
+MIN_GATEWAY_BUILD = 1051
 
 
 def _timeout_prefix(seconds: int) -> list[str]:
@@ -186,6 +189,31 @@ def has_gateway_artifacts() -> bool:
     return find_gateway_executable() is not None or bool(find_gateway_jars_dirs())
 
 
+def installed_gateway_builds() -> set[int]:
+    return {
+        int(match.group(1))
+        for directory in find_gateway_jars_dirs()
+        for jar in directory.glob("*.jar")
+        if (match := re.fullmatch(r"(?:jts4launch|twslaunch)-(\d{4,5})\.jar", jar.name))
+    }
+
+
+def gateway_build_supported() -> bool:
+    builds = installed_gateway_builds()
+    return len(builds) == 1 and min(builds) >= MIN_GATEWAY_BUILD
+
+
+def require_supported_gateway() -> None:
+    builds = installed_gateway_builds()
+    print(f"GATEWAY_INSTALLED_BUILDS={','.join(map(str, sorted(builds))) or 'unknown'}", flush=True)
+    if not gateway_build_supported():
+        raise RuntimeError(
+            f"GATEWAY_API_COMPATIBILITY=unsupported; required build >= {MIN_GATEWAY_BUILD}. "
+            "Do not attempt authentication or arm cron with an obsolete Gateway."
+        )
+    print("GATEWAY_API_COMPATIBILITY=supported", flush=True)
+
+
 def ensure_ib_gateway_installed(*, recovery: bool = False) -> None:
     if has_gateway_artifacts():
         chown_recursive(IB_GATEWAY_DIR)
@@ -240,6 +268,7 @@ def ensure_ib_gateway_installed(*, recovery: bool = False) -> None:
             "IB Gateway installer completed but no executable or jars were found under "
             f"{IB_GATEWAY_DIR}"
         )
+    require_supported_gateway()
     chown_recursive(IB_GATEWAY_DIR)
 
 
@@ -302,7 +331,7 @@ def verify_dev_recovery() -> bool:
     return True
 
 
-def preserve_and_refresh(path: Path, install, *, label: str, valid=None) -> bool:
+def preserve_and_refresh(path: Path, install, *, label: str, valid=None, retry_interrupted=False) -> bool:
     """One reversible refresh only; never overwrite the pre-recovery installation."""
     backup = path.with_name(path.name + ".poma-pre-recovery")
     if path.is_symlink() or backup.is_symlink():
@@ -316,9 +345,11 @@ def preserve_and_refresh(path: Path, install, *, label: str, valid=None) -> bool
                 shutil.rmtree(path)
             backup.rename(path)
             print(f"DEV_RUNTIME_REFRESH_{label}=interrupted_previous_install_restored", flush=True)
+            if not retry_interrupted:
+                return False
+        else:
+            print(f"DEV_RUNTIME_REFRESH_{label}=already_attempted", flush=True)
             return False
-        print(f"DEV_RUNTIME_REFRESH_{label}=already_attempted", flush=True)
-        return False
     if not path.exists():
         install()
         return True
@@ -329,7 +360,8 @@ def preserve_and_refresh(path: Path, install, *, label: str, valid=None) -> bool
         install()
         if valid is not None and not valid():
             raise RuntimeError("refreshed installation failed validation")
-    except Exception:
+    except Exception as exc:
+        print(f"DEV_RUNTIME_REFRESH_{label}_ERROR={type(exc).__name__}: {exc}", flush=True)
         # Failed download/installer never leaves a missing or partial runtime.
         if path.exists():
             shutil.rmtree(path)
@@ -348,10 +380,12 @@ def refresh_dev_runtime() -> None:
         IBC_DIR, lambda: ensure_ibc_installed(DEV_RECOVERY_IBC_VERSION, recovery=True), label="IBC",
         valid=lambda: (IBC_DIR / "gatewaystart.sh").is_file() and (IBC_DIR / "IBC.jar").is_file(),
     )
-    preserve_and_refresh(
-        IB_GATEWAY_DIR, lambda: ensure_ib_gateway_installed(recovery=True),
-        label="GATEWAY", valid=has_gateway_artifacts,
-    )
+    if not gateway_build_supported():
+        preserve_and_refresh(
+            IB_GATEWAY_DIR, lambda: ensure_ib_gateway_installed(recovery=True),
+            label="GATEWAY", valid=gateway_build_supported, retry_interrupted=True,
+        )
+    require_supported_gateway()
     if os.environ.get("POMA_DEV_PRIVATE_DIALOG") == "1":
         required = ("scrot", "tesseract", "xprop", "xwininfo", "xdotool")
         if not all(shutil.which(tool) for tool in required):
@@ -364,6 +398,9 @@ def refresh_dev_runtime() -> None:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--check-build"]:
+        require_supported_gateway()
+        return 0
     refresh = verify_dev_recovery()
     stop_gateway_service()
     ensure_runtime_packages()
@@ -372,6 +409,7 @@ def main() -> int:
     if refresh:
         refresh_dev_runtime()
     ensure_ib_gateway_installed()
+    require_supported_gateway()
     ensure_ibc_installed()
     print("IB Gateway runtime artifacts, packages, and directories are repaired.")
     return 0

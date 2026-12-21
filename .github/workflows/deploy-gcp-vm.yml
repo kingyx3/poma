@@ -651,10 +651,13 @@ jobs:
 
           timed "VM readiness" ensure_vm_ready
 
+          timed "Verify POMA schedule paused across UID aliases" run_with_timeout 90s \
+            gcloud compute ssh "${instance_name}" "${ssh_common[@]}" --command 'sudo python3 - pause' \
+              < ops/scripts/gateway_schedule.py
+
           timed "Pause app cron before deploy" run_with_timeout 45s \
             gcloud compute ssh "${instance_name}" "${ssh_common[@]}" --command '
               set +e
-              sudo crontab -r -u poma 2>/dev/null || true
               sudo systemctl stop cron || true
               if [ -f /opt/poma/docker-compose.vm.yml ] && [ -f /opt/poma/.compose.env ]; then
                 cd /opt/poma && sudo -u poma docker compose --env-file .compose.env -f docker-compose.vm.yml down --remove-orphans || true

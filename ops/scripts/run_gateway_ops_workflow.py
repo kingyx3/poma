@@ -194,7 +194,7 @@ def main() -> int:
     no_progress_after = env("IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS", "180")
     max_trading_login_restarts = int(env("IB_GATEWAY_MAX_TRADING_LOGIN_RESTARTS", "1"))
     ibkr_check_timeout_seconds = int(env("IB_GATEWAY_IBKR_CHECK_TIMEOUT_SECONDS", "300"))
-    runtime_repair_timeout_seconds = int(env("IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS", "780"))
+    runtime_repair_timeout_seconds = int(env("IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS", "1500"))
     # --verbosity=error and --no-user-output-enabled silence gcloud's per-invocation chatter
     # ("Updating instance ssh metadata...", SSH key propagation waits, IAP NumPy warnings) that
     # otherwise repeats on every poll attempt; remote command output is unaffected (it comes from
@@ -203,7 +203,7 @@ def main() -> int:
         "--zone",
         zone,
         "--tunnel-through-iap",
-        "--ssh-key-expire-after=15m",
+        "--ssh-key-expire-after=45m",
         "--quiet",
         "--verbosity=error",
         "--no-user-output-enabled",
@@ -245,6 +245,13 @@ def main() -> int:
             )
         )
 
+    def schedule(action: str) -> int:
+        return gcloud(
+            "compute", "ssh", vm_name, *ssh_common,
+            "--command", f"sudo python3 - {action}",
+            input_text=Path("ops/scripts/gateway_schedule.py").read_text(), timeout=150,
+        )
+
     def repair_runtime() -> int:
         check = (
             f"test -f '{sentinel}' && [ \"$(cat '{sentinel}')\" = '{revision}' ] && "
@@ -256,7 +263,8 @@ def main() -> int:
             "test -x /usr/local/bin/poma-cold-paper-gateway-login && "
             "test -f /usr/local/lib/poma-gateway-ops/gateway_incident_report.py && "
             "systemctl cat poma-gateway-watchdog.timer >/dev/null && "
-            "systemctl cat ibgateway >/dev/null"
+            "systemctl cat ibgateway >/dev/null && "
+            "sudo python3 /usr/local/lib/poma-gateway-ops/repair_ib_gateway_runtime.py --check-build"
         )
         if timed("IAP SSH/runtime sentinel check", lambda: remote(check, timeout=45)) == 0:
             print(f"Gateway runtime helpers already current ({revision}); skipping repair/install.")
@@ -295,10 +303,10 @@ def main() -> int:
             "sudo install -d -m 755 /usr/local/lib/poma-gateway-ops && "
             "sudo install -m 644 /tmp/gateway_incident_report.py /tmp/diagnose_gateway_dialog.py "
             "/tmp/send_private_gateway_dialog.py /tmp/diagnose_ib_gateway_runtime.py "
-            "/tmp/cold_paper_gateway_login.py /usr/local/lib/poma-gateway-ops/ && "
+            "/tmp/cold_paper_gateway_login.py /tmp/repair_ib_gateway_runtime.py /usr/local/lib/poma-gateway-ops/ && "
             + ("sudo env POMA_DEV_GATEWAY_REFRESH=1 POMA_DEV_PRIVATE_DIALOG="
                + ("1" if private_photo else "0") + " python3 /tmp/repair_ib_gateway_runtime.py && "
-               if fresh_profile else "sudo python3 /tmp/repair_ib_gateway_runtime.py && ") +
+               if dev_paper else "sudo python3 /tmp/repair_ib_gateway_runtime.py && ") +
             "sudo python3 /tmp/install_ibc_config_helper.py && " +
             ("sudo env POMA_GATEWAY_DEFER_START=1 sh /tmp/ensure_ibgateway_service.sh && "
              if deploy_environment == "dev" and action == "configure-paper"
@@ -531,7 +539,7 @@ def main() -> int:
         # unauthenticated API mid-restart; only successful readiness re-arms it.
         if action in {"configure-paper", "configure-live"} and timed(
             "Pause scheduled trades during Gateway reauthentication",
-            lambda: remote("sudo crontab -r -u poma 2>/dev/null || true", timeout=60),
+            lambda: schedule("pause"),
         ) != 0:
             return 1
         if action == "status":
@@ -671,18 +679,28 @@ def main() -> int:
                 lambda: verify_recovery_watchdog(remote),
             ) != 0:
                 return 1
+            incident_stage = "api-readiness"
+            if timed(
+                "Read-only account and reconciliation API audit",
+                lambda: remote(
+                    "sudo -u poma bash -lc 'cd /opt/poma && docker compose --env-file .compose.env "
+                    "-f docker-compose.vm.yml run --rm poma ibkr-recovery-probe'",
+                    timeout=360,
+                ),
+            ) != 0:
+                record_failure(
+                    "read-only-broker-audit",
+                    "One or more account/order-history API checks failed. Schedule remains paused.",
+                    "Inspect all IBKR_RECOVERY result labels; no orders were placed or modified by the audit.",
+                )
+                return 1
             # App deploy deliberately leaves paper cron unarmed: opening a TCP socket is
             # not sufficient evidence that the Gateway has authenticated to the account.
             # Arm scheduling only after the completed API/permission checks above.
             incident_stage = "scheduler"
             schedule_status = timed(
                 "Enable authenticated paper schedule",
-                lambda: remote(
-                    "if sudo grep -qx TRADING_MODE=paper /opt/poma/.env; then "
-                    "sudo -u poma crontab /opt/poma/ops/cron/poma.cron && sudo systemctl restart cron; "
-                    "else echo 'App is not configured for paper trading; leaving its schedule unchanged.'; fi",
-                    timeout=120,
-                ),
+                lambda: schedule("paper"),
             )
             recovery_complete = schedule_status == 0
             return schedule_status
@@ -711,13 +729,7 @@ def main() -> int:
         # when the rendered app config explicitly opts into live trading.
         return timed(
             "Enable authenticated live schedule",
-            lambda: remote(
-                "if sudo grep -qx TRADING_MODE=live /opt/poma/.env && "
-                "sudo grep -qx ALLOW_LIVE_TRADING=true /opt/poma/.env; then "
-                "sudo -u poma crontab /opt/poma/ops/cron/poma.cron && sudo systemctl restart cron; "
-                "else echo 'App is not configured for live trading; leaving its schedule unchanged.'; fi",
-                timeout=120,
-            ),
+            lambda: schedule("live"),
         )
 
     finally:

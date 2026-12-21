@@ -38,13 +38,13 @@ class PrivateGatewayDialogTests(unittest.TestCase):
         self.assertFalse(diag.private_chat_verified("test-token", "123"))
 
     @patch.object(diag, "call_telegram")
-    def test_send_photo_uses_protected_content_and_one_attempt(self, call):
+    def test_send_photo_is_saveable_with_one_attempt(self, call):
         call.return_value = {"chat": {"type": "private", "id": 123}}
         self.assertTrue(diag.send_photo("test-token", "123", fake_png()))
         call.assert_called_once()
         args = call.call_args.args
         self.assertEqual(args[1], "sendPhoto")
-        self.assertIn(b'name="protect_content"\r\n\r\ntrue', args[2])
+        self.assertIn(b'name="protect_content"\r\n\r\nfalse', args[2])
         self.assertIn(fake_png(), args[2])
 
     @patch.object(diag, "api_socket_open", return_value=False)
@@ -207,3 +207,4 @@ class PrivateGatewayDialogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

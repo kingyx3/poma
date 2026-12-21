@@ -16,7 +16,7 @@ on:
         options: [status, restart, logs, app-logs, fix-app-docker-perms, verify-socket, verify-market-data, configure-paper, configure-live, clear-rebalance-state]
         default: status
       send_private_gateway_dialog_on_failure:
-        description: DEV paper only - send one protected diagnostic photo or safe refusal notice if configure fails.
+        description: DEV paper only - send one saveable diagnostic photo or safe refusal notice if configure fails.
         type: boolean
         default: false
       log_lines:
@@ -39,7 +39,7 @@ on:
       send_private_gateway_dialog_on_failure:
         required: false
         type: boolean
-        # The DEV operator opted in to the protected, verified modal crop in
+        # The DEV operator opted in to the private, verified modal crop in
         # automated recovery. The runtime still refuses all non-DEV/paper use.
         default: true
 
@@ -55,7 +55,7 @@ jobs:
   gateway-ops:
     name: IB Gateway ${{ inputs.action }} (${{ inputs.deploy_environment }})
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     environment: ${{ inputs.deploy_environment }}
     env:
       DEPLOY_ENVIRONMENT: ${{ inputs.deploy_environment }}
@@ -67,7 +67,7 @@ jobs:
       IB_GATEWAY_LOGIN_PROGRESS_GRACE_SECONDS: 180
       IB_GATEWAY_MAX_TRADING_LOGIN_RESTARTS: 1
       IB_GATEWAY_IBKR_CHECK_TIMEOUT_SECONDS: 600
-      IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 780
+      IB_GATEWAY_RUNTIME_REPAIR_TIMEOUT_SECONDS: 1500
       IBKR_LOGIN_ID: ${{ secrets.IBKR_LOGIN_ID }}
       IBKR_LOGIN_SECRET: ${{ secrets.IBKR_LOGIN_SECRET }}
       IBKR_LOGIN_ID_PAPER: ${{ secrets.IBKR_LOGIN_ID_PAPER }}

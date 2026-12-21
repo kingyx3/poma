@@ -131,7 +131,7 @@ def test_replacement_limit_order_preserves_lse_contract_identity(monkeypatch: py
     assert contract.currency == "USD"
     assert contract.conId == 923456
     assert order.action == "BUY"
-    assert order.lmtPrice == 11.53
+    assert float(order.lmtPrice) == 11.53
     assert snapshot.order_ref == f"poma:paper:0:{ticker}:BUY:r1"
     assert snapshot.raw_status == "Submitted"
 

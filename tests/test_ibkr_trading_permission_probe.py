@@ -89,3 +89,13 @@ def test_ibkr_broker_blocks_orders_when_session_is_not_trade_enabled(
     assert [result.status for result in results] == [BROKER_UNAVAILABLE_STATUS]
     assert "not trading-enabled" in str(results[0].message)
     assert "without Trading/Market Data permissions" in str(results[0].message)
+
+
+def test_refused_what_if_response_cannot_prove_trading_permission() -> None:
+    class FakeIB:
+        def whatIfOrder(self, *_args):  # noqa: N802
+            return None
+
+    ok, detail = _probe_trading_permissions(FakeIB(), make_settings(TRADING_MODE="paper"))
+    assert not ok
+    assert "not verified" in detail
