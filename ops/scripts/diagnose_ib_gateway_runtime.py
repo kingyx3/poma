@@ -32,6 +32,7 @@ LOG_PATHS = (
     Path("/var/log/poma/ibgateway"),
     Path("/tmp/poma-ibgateway"),
 )
+PRIVATE_LOGS = Path("/home/poma/ibc/private-dialog-logs")
 PORTS = ("7497", "4001", "4002", "5900")
 SENSITIVE_KEYS = {"IbLoginId", "IbPassword", "TWSUSERID", "TWSPASSWORD"}
 _STARTUP_GRACE_STAGES = frozenset({"service-active-no-process"})
@@ -216,13 +217,96 @@ def recent_log_hints(log_lines: int) -> str:
     return redact("\n".join(chunks))
 
 
+def private_trace_text(directory: Path = PRIVATE_LOGS) -> str:
+    """Read only current launch logs, with a strict bound; never emit their contents."""
+    try:
+        started = (directory / "launch-started").stat().st_mtime_ns
+        paths = [path for path in directory.iterdir()
+                 if not path.is_symlink() and path.is_file() and path.name not in {"launch-started", "trace.ini", "trace-next-launch"}
+                 and path.stat().st_mtime_ns >= started]
+        chunks = []
+        for path in sorted(paths, key=lambda item: item.stat().st_mtime_ns)[-3:]:
+            with path.open("rb") as file:
+                file.seek(max(0, path.stat().st_size - 262144))
+                chunks.append(file.read(262144).decode(errors="replace"))
+        return "\n".join(chunks)
+    except OSError:
+        return ""
+
+
+_PRIVATE_BLOCKERS = (
+    ("credentials-rejected", r"(?:invalid|incorrect|unrecognized|wrong) (?:user\s*name|password|credentials)|"
+     r"(?:user\s*name|password|credentials).{0,30}(?:incorrect|invalid|not recognized)",
+     "IBKR rejected the paper credentials. Verify the paper login in IBKR and update the DEV secrets."),
+    ("account-restricted", r"account.{0,40}(?:locked|disabled|suspended|restricted)|too many (?:login|attempts)",
+     "IBKR reports an account restriction or too many login attempts. Resolve it at IBKR before restarting."),
+    ("gateway-upgrade-required", r"(?:upgrade|update) (?:is )?required|unsupported version|"
+     r"version.{0,40}(?:no longer supported|out of date|too old)",
+     "IBKR reports a required Gateway version update."),
+    ("paper-consent-required", r"(?:paper trading|simulated trading).{0,80}(?:disclaimer|agreement|acknowledge)|"
+     r"(?:disclaimer|agreement).{0,80}(?:paper trading|simulated trading)",
+     "IBKR paper account requires a disclaimer or agreement. Review and accept it yourself if appropriate."),
+    ("competing-session", r"(?:another|existing|competing|active).{0,40}(?:session|login)|logged in elsewhere",
+     "IBKR reports a competing session. Check and close the conflicting paper session if appropriate."),
+    ("tls-failure", r"(?:ssl|tls).{0,50}(?:error|failed|failure|exception)|"
+     r"certificate.{0,40}(?:invalid|expired|error|untrusted)",
+     "Gateway reports TLS or certificate failure; inspect VM time, trust store and network connectivity."),
+    ("broker-connection-failure", r"(?:unable|failed|cannot|could not) to (?:connect|reach)|"
+     r"connection (?:failed|refused|timed out)|network (?:error|unavailable)",
+     "Gateway reports a broker/network connection failure before authentication."),
+)
+
+
+def classify_private_dialog(text: str) -> StartupClassification | None:
+    # Only interpret component text after an actual untitled dialog opens; never
+    # interpret IBC's startup config dump (which contains unrelated settings).
+    dialogs = list(re.finditer(
+        r"(?im)^.*detected dialog entitled:.*(?:no title|untitled).*event=Opened.*$", text,
+    ))
+    if not dialogs:
+        return None
+    dialog = text[dialogs[-1].end():]
+    if re.search(r"(?im)^.*detected dialog entitled:.*event=(?:Closed|Closing).*\n", dialog):
+        return None
+    normalized = " ".join(dialog.casefold().split())
+    for stage, pattern, reason in _PRIVATE_BLOCKERS:
+        if re.search(pattern, normalized):
+            return StartupClassification(stage, "fail", reason)
+    if re.search(r"second[- ]factor authentication|two[- ]factor authentication|verification code|"
+                 r"approve.{0,60}(?:mobile|ibkr app|ib key)", normalized):
+        return StartupClassification(
+            "login-reached-2fa-pending", "continue", "Current IBKR dialog indicates mobile approval is needed.",
+        )
+    return StartupClassification(
+        "login-reached-awaiting-auth", "continue",
+        "An untitled login dialog remains open; no known broker blocker was identified in private component logs.",
+    )
+
+
+def print_private_summary() -> None:
+    section("Private Gateway component trace")
+    result = classify_private_dialog(private_trace_text())
+    print(f"GATEWAY_PRIVATE_TRACE_CATEGORY={result.stage if result else 'no_current_untitled_dialog'}")
+    if result:
+        print(f"GATEWAY_PRIVATE_TRACE_REASON={result.reason}")
+    print("Raw Gateway component logs remain private on the DEV VM.")
+
+
 def classify_startup(log_lines: int) -> StartupClassification:
     processes = process_summary()
     flags = process_flags(processes)
+    active = service_active()
+    socket_open = listener_open("7497")
+    private = PRIVATE_LOGS.is_dir()
+    trace = private_trace_text() if private else ""
+    if private and active and not socket_open and flags["java"]:
+        blocker = classify_private_dialog(trace)
+        if blocker:
+            return blocker
     return classify_startup_state(
         service_exists=service_exists(),
-        service_active=service_active(),
-        api_socket_open=listener_open("7497"),
+        service_active=active,
+        api_socket_open=socket_open,
         config_exists=IBC_CONFIG.exists(),
         has_xvfb=flags["xvfb"],
         has_fluxbox=flags["fluxbox"],
@@ -230,7 +314,7 @@ def classify_startup(log_lines: int) -> StartupClassification:
         has_gatewaystart=flags["gatewaystart"],
         has_java=flags["java"],
         has_ibgateway=flags["ibgateway"],
-        log_text=recent_log_text(log_lines),
+        log_text=trace if private else recent_log_text(log_lines),
     )
 
 
@@ -251,6 +335,9 @@ def print_visible_startup_failure(classification: StartupClassification, log_lin
     print(f"VISIBLE_STARTUP_ACTION={classification.action}")
     print(f"VISIBLE_STARTUP_REASON={classification.reason}")
     print(f"VISIBLE_STARTUP_FAILURE_REASON={reason}")
+    if PRIVATE_LOGS.is_dir():
+        print_private_summary()
+        return
     section("Gateway-related processes")
     print(redact(process_summary()))
     section("Relevant listening ports")
@@ -333,6 +420,10 @@ def validate_config(mode: str) -> int:
 
 
 def progress(log_lines: int) -> int:
+    if PRIVATE_LOGS.is_dir():
+        print_startup(log_lines)
+        print_private_summary()
+        return 0
     print_command("ibgateway service active state", ["systemctl", "is-active", "ibgateway"], timeout=10)
     section("Gateway-related processes")
     print(redact(process_summary()))
@@ -350,6 +441,8 @@ def progress(log_lines: int) -> int:
 
 
 def diagnose(log_lines: int) -> int:
+    if PRIVATE_LOGS.is_dir():
+        return progress(log_lines)
     print_command("systemctl status ibgateway", ["systemctl", "status", "ibgateway", "--no-pager", f"--lines={log_lines}"], timeout=30)
     print_command("journalctl -u ibgateway", ["journalctl", "-u", "ibgateway", "-n", str(log_lines), "--no-pager"], timeout=30)
     progress(log_lines)
@@ -399,3 +492,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

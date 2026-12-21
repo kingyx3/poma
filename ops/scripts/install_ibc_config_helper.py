@@ -373,13 +373,13 @@ def configure_ibc_launcher() -> None:
     gateway_tws_path, gateway_major_version = gateway_program_layout(gateway_jars_dir, text)
     replacements = {
         "TWS_MAJOR_VRSN": gateway_major_version,
-        "IBC_INI": "/home/poma/ibc/config.ini",
+        "IBC_INI": '"${POMA_IBC_INI:-/home/poma/ibc/config.ini}"',
         "TRADING_MODE": "",
         "TWOFA_TIMEOUT_ACTION": "exit",
         "IBC_PATH": str(IBC_DIR),
         "TWS_PATH": str(gateway_tws_path),
         "TWS_SETTINGS_PATH": "/home/poma/Jts",
-        "LOG_PATH": "/home/poma/ibc/logs",
+        "LOG_PATH": '"${POMA_IBC_LOG_PATH:-/home/poma/ibc/logs}"',
         "TWSUSERID": "",
         "TWSPASSWORD": "",
         "FIXUSERID": "",
@@ -437,3 +437,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

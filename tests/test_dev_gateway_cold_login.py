@@ -7,6 +7,7 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from ops.scripts import cold_paper_gateway_login as cold
+from ops.scripts import diagnose_ib_gateway_runtime as diag
 from ops.scripts import gateway_auth_watchdog as watchdog
 from ops.scripts import install_ibc_config_helper as installer
 
@@ -63,6 +64,57 @@ class ColdLoginTests(unittest.TestCase):
         with self.assertRaisesRegex(cold.RecoveryRefused, "process_present"):
             cold.verify_stopped()
 
+    def test_preserve_profile_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Jts"
+            root.mkdir()
+            (root / "jts.ini").write_text("original")
+            self.assertEqual(cold.reset_profile_once(root), "original_profile_preserved")
+            backup = root.with_name("Jts.poma-pre-recovery")
+            self.assertEqual((backup / "jts.ini").read_text(), "original")
+            self.assertEqual(list(root.iterdir()), [])
+            (root / "new.ini").write_text("new")
+            self.assertEqual(cold.reset_profile_once(root), "backup_already_exists")
+            self.assertEqual((root / "new.ini").read_text(), "new")
+
+    def test_profile_refuses_symlink_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Jts"
+            root.mkdir()
+            (root / "jts.ini").write_text("original")
+            root.with_name("Jts.poma-pre-recovery").symlink_to(root)
+            with self.assertRaisesRegex(cold.RecoveryRefused, "backup_not_verified"):
+                cold.reset_profile_once(root)
+            self.assertEqual((root / "jts.ini").read_text(), "original")
+
+    def test_private_trace_config_preserves_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "config.ini"
+            private = Path(tmp) / "private-dialog-logs"
+            conf.write_text("IbLoginId=example\nIbPassword=example-secret\nLogComponents=always\n")
+            original = conf.read_text()
+            cold.prepare_private_trace(conf, private)
+            trace = private / "trace.ini"
+            self.assertIn("LogStructureWhen=open", trace.read_text())
+            self.assertIn("LogStructureScope=untitled", trace.read_text())
+            self.assertNotIn("LogComponents", trace.read_text())
+            self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((private / "trace-next-launch").is_file())
+            self.assertEqual(conf.read_text(), original)
+            self.assertIn("IbPassword=example-secret", trace.read_text())
+
+    def test_private_trace_returns_fixed_category_not_text(self):
+        trace = "IBC: detected dialog entitled: ** no title **; event=Opened\n"
+        result = diag.classify_private_dialog(trace + "Invalid username or password: example-secret")
+        self.assertEqual(result.stage, "credentials-rejected")
+        self.assertEqual(result.action, "fail")
+        self.assertNotIn("example-secret", str(result))
+        self.assertIsNone(diag.classify_private_dialog("Configuration: Invalid username or password"))
+        self.assertIsNone(diag.classify_private_dialog(
+            trace + "Invalid username or password\nIBC: detected dialog entitled: ** no title **; event=Closed\n"
+        ))
+
     def test_vendor_jar_version_wins_over_stale_launcher_label(self):
         with tempfile.TemporaryDirectory() as tmp:
             jars = Path(tmp) / "jars"
@@ -99,3 +151,4 @@ class ColdLoginTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

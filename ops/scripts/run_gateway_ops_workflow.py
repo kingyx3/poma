@@ -492,6 +492,7 @@ def main() -> int:
         timeout=120,
     ) != 0:
         return 1
+    fresh_profile = False
     try:
         # The gateway will be restarted below. Prevent cron from hitting the
         # unauthenticated API mid-restart; only successful readiness re-arms it.
@@ -570,6 +571,15 @@ def main() -> int:
 
         login_id = env("BROKER_LOGIN_ID")
         login_secret = env("BROKER_LOGIN_VALUE")
+        if deploy_environment == "dev" and action == "configure-paper":
+            # Capture the pre-repair state, not the closed socket caused by our own stop.
+            status, evidence = remote_capture(
+                "command -v nc >/dev/null || exit 1; "
+                "if nc -z -w 2 127.0.0.1 7497; then echo GATEWAY_PRE_RECOVERY_SOCKET=open; "
+                "else rc=$?; if [ \"$rc\" = 1 ]; then echo GATEWAY_PRE_RECOVERY_SOCKET=closed; "
+                "else exit \"$rc\"; fi; fi", timeout=45,
+            )
+            fresh_profile = status == 0 and "GATEWAY_PRE_RECOVERY_SOCKET=closed" in evidence.splitlines()
         if repair_runtime() != 0:
             return 1
         mode = action.removeprefix("configure-")
@@ -603,7 +613,8 @@ def main() -> int:
             restart_command = (
                 "sudo -u poma /usr/local/bin/poma-cold-paper-gateway-login --check && "
                 "sudo systemctl stop ibgateway && "
-                "sudo -u poma /usr/local/bin/poma-cold-paper-gateway-login && "
+                "sudo -u poma /usr/local/bin/poma-cold-paper-gateway-login"
+                + (" --fresh-profile" if fresh_profile else "") + " && "
                 "sudo systemctl start ibgateway"
             )
         if timed("Restart ibgateway after IBC configuration", lambda: remote(restart_command, timeout=240)) != 0:
@@ -682,3 +693,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
