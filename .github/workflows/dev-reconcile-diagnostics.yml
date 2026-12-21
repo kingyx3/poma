@@ -51,12 +51,12 @@ jobs:
           set -euo pipefail
           timeout --kill-after=30s 5m gcloud compute ssh "${GCP_VM_NAME}" \
             --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
-            --command 'if command -v scrot >/dev/null && command -v tesseract >/dev/null && command -v xprop >/dev/null && command -v xwininfo >/dev/null; then exit 0; fi;
+            --command 'if command -v scrot >/dev/null && command -v tesseract >/dev/null && command -v xprop >/dev/null && command -v xwininfo >/dev/null && command -v xdotool >/dev/null; then exit 0; fi;
               if [ "$(df -Pm / | awk "END {print \$4}")" -lt 1024 ]; then
                 echo "Insufficient disk space for optional OCR tools"; exit 1; fi;
               sudo timeout --kill-after=15s 90s apt-get update &&
               sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 150s apt-get install \
-              -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng x11-utils'
+              -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng x11-utils xdotool'
       - name: Send opted-in Gateway modal to verified private DEV Telegram chat
         if: ${{ inputs.send_private_gateway_dialog }}
         continue-on-error: true

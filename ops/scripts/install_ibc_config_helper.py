@@ -286,6 +286,16 @@ def current_gatewaystart_version(text: str) -> str | None:
 
 
 def gateway_version_from_jars_dir(jars_dir: Path, gatewaystart_text: str) -> str:
+    # The standalone installer can use a flat layout. IBC's old default
+    # launcher label (e.g. 1019) is not the installed Gateway build.
+    builds = {
+        match.group(1)
+        for jar in jars_dir.glob("*.jar")
+        if (match := re.fullmatch(r"(?:jts4launch|twslaunch)-(\d{4,5})\.jar", jar.name))
+    }
+    if len(builds) == 1:
+        return builds.pop()
+
     version_dir = find_numeric_ancestor(jars_dir)
     if version_dir is not None:
         return version_dir.name

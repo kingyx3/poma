@@ -127,6 +127,63 @@ def available_memory_mib() -> int | None:
     return None
 
 
+def print_gateway_resource_status(root: Path = Path("/sys/fs/cgroup/system.slice/ibgateway.service")) -> None:
+    # The systemd MemoryMax can be exhausted while host MemAvailable is positive.
+    # Read numeric cgroup counters only; never dump process command lines or logs.
+    for key, filename in (("memory_current_mib", "memory.current"), ("memory_limit_mib", "memory.max")):
+        try:
+            value = (root / filename).read_text().strip()
+            status = "unlimited" if value == "max" else "unknown"
+            if value.isdigit():
+                status = str(int(value) // (1024 * 1024))
+        except OSError:
+            status = "unknown"
+        print(f"gateway_cgroup_{key}={status}", flush=True)
+    try:
+        counters = dict(line.split() for line in (root / "memory.events").read_text().splitlines())
+    except (OSError, ValueError):
+        counters = {}
+    for event in ("oom", "oom_kill", "max"):
+        value = counters.get(event, "")
+        print(f"gateway_cgroup_{event}={'unknown' if not value.isdigit() else value}", flush=True)
+
+
+def login_evidence(log_text: str) -> str:
+    # Only fixed classifications leave the VM. The explicit UI events are more
+    # reliable than config keys containing 'login', 'password' or '2FA'.
+    progress = "no_current_login_evidence"
+    for line in log_text.splitlines():
+        if re.search(r"autorestart file found|Re-starting session", line, re.I):
+            progress = "cached_session_login"
+        elif re.search(r"Click button: (?:Paper Log In|Log In|Live Log In)", line, re.I):
+            progress = "credential_login_submitted"
+        elif re.search(r"detected dialog entitled: Second Factor Authentication.*event=(?:Opened|Focused)", line, re.I):
+            progress = "second_factor_dialog"
+        elif re.search(r"detected dialog entitled: \*\* no title \*\*.*event=(?:Opened|Focused)", line, re.I):
+            progress = "untitled_dialog_after_login"
+        elif re.search(r"Login has completed", line, re.I):
+            progress = "login_completed_api_not_verified"
+        elif re.search(r"Unrecognized Username or Password|Invalid username or password", line, re.I):
+            progress = "credentials_rejected"
+    return progress
+
+
+def print_recent_login_evidence(root: Path = Path("/home/poma/ibc/logs")) -> None:
+    try:
+        logs = [p for p in root.glob("*.txt") if p.is_file() and not p.is_symlink()]
+        if not logs:
+            logs = [p for p in root.glob("*.log") if p.is_file() and not p.is_symlink()]
+        newest = max(logs, key=lambda p: p.stat().st_mtime)
+        age = max(0, int(time.time() - newest.stat().st_mtime))
+        with newest.open("rb") as file:
+            file.seek(max(0, newest.stat().st_size - 128 * 1024))
+            evidence = login_evidence(file.read().decode(errors="replace"))
+        print(f"gateway_latest_ibc_log_age_seconds={age}", flush=True)
+        print(f"gateway_latest_ibc_login_evidence={evidence}", flush=True)
+    except (OSError, ValueError):
+        print("gateway_latest_ibc_login_evidence=unavailable", flush=True)
+
+
 def schedule_status() -> str:
     try:
         result = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5, check=False)
@@ -187,6 +244,8 @@ def main() -> int:
     print(f"vm_available_memory_mib={memory}", flush=True)
     print(f"vm_disk_free_mib={shutil.disk_usage('/').free // (1024 * 1024)}", flush=True)
     print(f"poma_schedule={schedule_status()}", flush=True)
+    print_gateway_resource_status()
+    print_recent_login_evidence()
     builds = installed_gateway_builds()
     label = launcher_version_label()
     print(f"gateway_jar_builds={','.join(map(str, builds)) or 'unknown'}", flush=True)

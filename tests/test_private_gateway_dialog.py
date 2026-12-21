@@ -94,6 +94,48 @@ class PrivateGatewayDialogTests(unittest.TestCase):
             diag.capture_verified_dialog()
         run.assert_called_once()
 
+    @patch.object(diag, "active_window", return_value="0x999")
+    @patch.object(diag, "input_focus", return_value="0x123")
+    @patch.object(diag, "gateway_pid_verified", return_value=True)
+    @patch.object(diag, "x_output")
+    def test_java_dialog_without_transient_property_uses_real_input_focus(self, output, *_mocks):
+        output.side_effect = [
+            'WM_CLASS(STRING) = "sun-awt-X11-XDialogPeer", "ibcalpha-ibc-IbcGateway"',
+            "Width: 320\nHeight: 200\nMap State: IsViewable",
+        ]
+        self.assertEqual(diag.verified_modal(), diag.Modal("0x123", 320, 200))
+        self.assertEqual(output.call_args_list[0].args[0][2], "0x123")
+
+    @patch.object(diag, "active_window", return_value="0x123")
+    @patch.object(diag, "input_focus", return_value="0x123")
+    @patch.object(diag, "gateway_pid_verified", return_value=True)
+    @patch.object(diag, "x_output", return_value='WM_CLASS(STRING) = "sun-awt-X11-XFramePeer"')
+    def test_java_main_frame_is_never_treated_as_modal(self, *_mocks):
+        with self.assertRaisesRegex(diag.DiagnosticError, "not_verified_modal"):
+            diag.verified_modal()
+
+    @patch.object(diag, "active_window", return_value="0x123")
+    @patch.object(diag, "input_focus", return_value="0x123")
+    @patch.object(diag, "gateway_pid_verified", return_value=False)
+    @patch.object(diag, "x_output", return_value="_NET_WM_WINDOW_TYPE_DIALOG")
+    def test_unrelated_dialog_is_never_sent(self, *_mocks):
+        with self.assertRaisesRegex(diag.DiagnosticError, "owner_not_verified"):
+            diag.verified_modal()
+
+    @patch.object(diag, "send_photo")
+    @patch.object(diag, "send_notice", return_value=True)
+    @patch.object(diag, "capture_verified_dialog", side_effect=diag.DiagnosticError("focused_window_not_verified_modal"))
+    @patch.object(diag, "private_chat_verified", return_value=True)
+    @patch.object(diag, "read_config", return_value=("test-token", "123"))
+    @patch.object(diag, "api_socket_open", return_value=False)
+    @patch.object(diag.shutil, "which", return_value="/usr/bin/test-tool")
+    @patch.object(diag.socket, "gethostname", return_value="poma-dev-free-tier")
+    def test_refused_photo_sends_only_fixed_notice(self, *_mocks):
+        notice, photo = _mocks[-2:]
+        self.assertEqual(diag.main(), 1)
+        notice.assert_called_once_with("test-token", "123", "focused_window_not_verified_modal")
+        photo.assert_not_called()
+
     def test_config_disallows_live_trading_and_group_chat_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".env"

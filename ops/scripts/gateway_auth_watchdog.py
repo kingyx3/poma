@@ -29,6 +29,8 @@ RESTART_COOLDOWN_SECONDS = 900
 RESTART_WINDOW_SECONDS = 3600
 MAX_RESTARTS_PER_WINDOW = 2
 ALERT_INTERVAL_SECONDS = 900
+PERSISTENT_ALERT_INTERVAL_SECONDS = 3600
+MAX_INCIDENT_BACKOFF_SECONDS = 21600
 
 
 @dataclass
@@ -37,6 +39,8 @@ class State:
     incident: bool = False
     last_alert: float = 0
     restarts: list[float] = field(default_factory=list)
+    incident_restarts: int = 0
+    last_incident_restart: float = 0
 
 
 def decide(state: State, status: str, now: float) -> tuple[bool, str | None]:
@@ -46,10 +50,14 @@ def decide(state: State, status: str, now: float) -> tuple[bool, str | None]:
         event = 'recovered' if state.incident else None
         state.failures = 0
         state.incident = False
+        state.incident_restarts = 0
+        state.last_incident_restart = 0
         return False, event
     if status == 'disabled':
         state.failures = 0
         state.incident = False
+        state.incident_restarts = 0
+        state.last_incident_restart = 0
         return False, None
     if status == 'configuration_error':
         state.failures = 0
@@ -65,12 +73,21 @@ def decide(state: State, status: str, now: float) -> tuple[bool, str | None]:
         return False, None
     state.incident = True
     cooldown = bool(state.restarts and now - state.restarts[-1] < RESTART_COOLDOWN_SECONDS)
-    if cooldown or len(state.restarts) >= MAX_RESTARTS_PER_WINDOW:
-        event = 'waiting' if now - state.last_alert >= ALERT_INTERVAL_SECONDS else None
+    # Do not retry login twice an hour for days. After the first two recovery
+    # attempts, keep checking authentication but progressively space restarts
+    # by 1, 2, 4, then 6 hours until a verified successful session resets this.
+    persistent = state.incident_restarts >= 2
+    backoff = min(MAX_INCIDENT_BACKOFF_SECONDS, 3600 * 2 ** min(3, max(0, state.incident_restarts - 2)))
+    incident_cooldown = persistent and now - state.last_incident_restart < backoff
+    alert_interval = PERSISTENT_ALERT_INTERVAL_SECONDS if persistent else ALERT_INTERVAL_SECONDS
+    if cooldown or incident_cooldown or len(state.restarts) >= MAX_RESTARTS_PER_WINDOW:
+        event = 'waiting' if now - state.last_alert >= alert_interval else None
         if event:
             state.last_alert = now
         return False, event
     state.restarts.append(now)
+    state.incident_restarts += 1
+    state.last_incident_restart = now
     state.failures = 0
     state.incident = True
     state.last_alert = now
@@ -84,7 +101,9 @@ def load_state(path: Path) -> State:
     state = State(**data)
     if type(state.failures) is not int or state.failures < 0 or type(state.incident) is not bool:
         raise ValueError('invalid watchdog state')
-    stamps = [state.last_alert, *state.restarts]
+    if type(state.incident_restarts) is not int or state.incident_restarts < 0:
+        raise ValueError('invalid incident restart count')
+    stamps = [state.last_alert, state.last_incident_restart, *state.restarts]
     if any(type(stamp) not in {int, float} or not math.isfinite(stamp) or stamp < 0 for stamp in stamps):
         raise ValueError('invalid watchdog timestamps')
     return state

@@ -183,4 +183,8 @@ if ! grep -q '_STARTUP_GRACE_STAGES' "${DIAG}" || \
 fi
 
 systemctl daemon-reload
-systemctl enable --now ibgateway
+if [ "${POMA_GATEWAY_DEFER_START:-0}" = 1 ]; then
+  systemctl enable ibgateway
+else
+  systemctl enable --now ibgateway
+fi

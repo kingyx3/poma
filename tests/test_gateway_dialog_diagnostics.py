@@ -78,6 +78,14 @@ class GatewayDialogTests(unittest.TestCase):
         self.assertNotIn("-u", calls[2])
         self.assertEqual(calls[3][-1], "11")
 
+    def test_login_evidence_distinguishes_ui_events_from_config_keys(self):
+        self.assertEqual(diag.login_evidence("ReloginAfterSecondFactorAuthenticationTimeout=yes"),
+                         "no_current_login_evidence")
+        text = "Click button: Paper Log In\ndetected dialog entitled: ** no title **; event=Focused"
+        self.assertEqual(diag.login_evidence(text), "untitled_dialog_after_login")
+        self.assertEqual(diag.login_evidence(text + "\nLogin has completed"), "login_completed_api_not_verified")
+        self.assertEqual(diag.login_evidence("autorestart file found at private/path"), "cached_session_login")
+
     def test_build_is_inferred_from_vendor_jars_not_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

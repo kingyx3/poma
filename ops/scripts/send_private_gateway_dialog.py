@@ -100,7 +100,7 @@ def send_photo(token: str, chat_id: str, photo: bytes) -> bool:
     pieces = []
     for key, value in (
         ("chat_id", chat_id),
-        ("caption", "POMA DEV · opt-in Gateway diagnostic. Focused dialog only; do not share credentials."),
+        ("caption", "POMA DEV · opt-in Gateway diagnostic. Verified Gateway dialog only; do not share credentials."),
         ("protect_content", "true"),
     ):
         pieces.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode())
@@ -110,6 +110,20 @@ def send_photo(token: str, chat_id: str, photo: bytes) -> bool:
     )
     pieces.extend((photo, f"\r\n--{boundary}--\r\n".encode()))
     message = call_telegram(token, "sendPhoto", b"".join(pieces), f"multipart/form-data; boundary={boundary}")
+    chat = message.get("chat", {})
+    return isinstance(chat, dict) and chat.get("type") == "private" and str(chat.get("id")) == chat_id
+
+
+def send_notice(token: str, chat_id: str, reason: str) -> bool:
+    # A fixed failure label is useful even when privacy guards refuse a photo.
+    message = call_telegram(
+        token, "sendMessage", urlencode({
+            "chat_id": chat_id,
+            "text": "POMA DEV · Gateway diagnostic photo withheld: " + reason +
+                    ". Check the DEV Reconcile Diagnostics run for more details.",
+            "protect_content": "true",
+        }).encode(), "application/x-www-form-urlencoded",
+    )
     chat = message.get("chat", {})
     return isinstance(chat, dict) and chat.get("type") == "private" and str(chat.get("id")) == chat_id
 
@@ -137,23 +151,54 @@ def gateway_pid_verified(properties: str) -> bool:
         return False
 
 
+def input_focus() -> str | None:
+    # Fluxbox's EWMH active window can be stale. Ask X for the focused client.
+    value = x_output(["xdotool", "getwindowfocus"]).strip()
+    if re.fullmatch(r"\d+", value) and int(value) > 0:
+        return hex(int(value))
+    return None
+
+
+def referenced_window(properties: str, key: str) -> str | None:
+    match = re.search(
+        rf"(?m)^{re.escape(key)}\(WINDOW\): window id # (0x[0-9a-f]+)\b", properties, re.I,
+    )
+    return match.group(1) if match and int(match.group(1), 16) else None
+
+
 def verified_modal() -> Modal:
-    window_id = active_window()
+    # scrot -u captures the actual X input focus. Never use a background window
+    # or fall back to desktop/root capture for delivery.
+    window_id = input_focus()
     if not window_id:
-        raise DiagnosticError("no_focused_window")
+        raise DiagnosticError("no_verified_input_focus")
     props = x_output([
-        "xprop", "-id", window_id, "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_TRANSIENT_FOR", "_NET_WM_PID",
+        "xprop", "-id", window_id, "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE",
+        "WM_TRANSIENT_FOR", "WM_CLIENT_LEADER", "_NET_WM_PID", "WM_CLASS",
     ])
-    transient = re.search(r"(?m)^WM_TRANSIENT_FOR\(WINDOW\): window id # (0x[0-9a-f]+)\b", props, re.I)
-    is_dialog = "_NET_WM_WINDOW_TYPE_DIALOG" in props or "_NET_WM_STATE_MODAL" in props
-    if not transient or not int(transient.group(1), 16) or not is_dialog:
+    transient = referenced_window(props, "WM_TRANSIENT_FOR")
+    leader = referenced_window(props, "WM_CLIENT_LEADER")
+    direct_owner = gateway_pid_verified(props)
+    referenced_owner = any(
+        gateway_pid_verified(x_output(["xprop", "-id", parent, "_NET_WM_PID"]))
+        for parent in (transient, leader) if parent and parent != window_id
+    )
+    owner = direct_owner or referenced_owner
+    typed_dialog = "_NET_WM_WINDOW_TYPE_DIALOG" in props or "_NET_WM_STATE_MODAL" in props
+    # Java XDialogPeer can omit WM_TRANSIENT_FOR/EWMH modal metadata. Require
+    # a positive Java dialog class, verified Gateway ownership and actual focus.
+    java_dialog = bool(re.search(r'(?m)^WM_CLASS\(STRING\).*\bsun-awt-X11-XDialogPeer\b', props))
+    print(
+        "gateway_focus_metadata="
+        f"active_matches:{active_window() == window_id},"
+        f"dialog_type:{typed_dialog},transient:{bool(transient)},"
+        f"java_dialog_peer:{java_dialog},gateway_owner:{owner}",
+        flush=True,
+    )
+    if not owner:
+        raise DiagnosticError("focused_window_owner_not_verified_gateway")
+    if not (typed_dialog or java_dialog):
         raise DiagnosticError("focused_window_not_verified_modal")
-    # Some Java dialogs don't publish their own PID. In that case verify the owner
-    # window's PID through the transient-parent property; never fall back to root/full screen.
-    if not gateway_pid_verified(props):
-        parent = x_output(["xprop", "-id", transient.group(1), "_NET_WM_PID"])
-        if not gateway_pid_verified(parent):
-            raise DiagnosticError("focused_modal_owner_not_verified_gateway")
     info = x_output(["xwininfo", "-id", window_id])
     width = re.search(r"(?m)^\s*Width:\s*(\d+)\s*$", info)
     height = re.search(r"(?m)^\s*Height:\s*(\d+)\s*$", info)
@@ -216,16 +261,18 @@ def capture_verified_dialog() -> bytes:
 
 
 def main() -> int:
+    verified_recipient = None
     try:
         if socket.gethostname().split(".")[0] != "poma-dev-free-tier":
             raise DiagnosticError("refused_non_dev_host")
-        if not all(shutil.which(tool) for tool in ("scrot", "tesseract", "xprop", "xwininfo")):
+        if not all(shutil.which(tool) for tool in ("scrot", "tesseract", "xprop", "xwininfo", "xdotool")):
             raise DiagnosticError("dialog_tools_missing_enable_install_ocr_tools")
         if api_socket_open():
             raise DiagnosticError("refused_api_socket_open")
         token, chat_id = read_config()
         if not private_chat_verified(token, chat_id):
             raise DiagnosticError("telegram_destination_not_verified_private")
+        verified_recipient = (token, chat_id)
         photo = capture_verified_dialog()
         if not send_photo(token, chat_id, photo):
             raise DiagnosticError("telegram_delivery_not_verified")
@@ -233,6 +280,18 @@ def main() -> int:
         return 0
     except DiagnosticError as exc:
         print(f"GATEWAY_PRIVATE_DIALOG={exc}", flush=True)
+        # Never retry an ambiguous sendPhoto request. When capture was refused,
+        # deliver a fixed text notice to the already verified chat instead.
+        if verified_recipient and str(exc).startswith(("focused_", "modal_", "no_", "gateway_state_")):
+            try:
+                delivered = send_notice(*verified_recipient, str(exc))
+            except DiagnosticError:
+                delivered = False
+            print(
+                "GATEWAY_PRIVATE_DIALOG_NOTICE=" +
+                ("delivered_to_verified_private_chat" if delivered else "delivery_not_verified"),
+                flush=True,
+            )
     except Exception:  # noqa: BLE001 - do not expose an API URL, subprocess output or screenshot on failure
         print("GATEWAY_PRIVATE_DIALOG=diagnostic_failed_safely", flush=True)
     return 1

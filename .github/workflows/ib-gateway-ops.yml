@@ -15,6 +15,10 @@ on:
         type: choice
         options: [status, restart, logs, app-logs, fix-app-docker-perms, verify-socket, verify-market-data, configure-paper, configure-live, clear-rebalance-state]
         default: status
+      send_private_gateway_dialog_on_failure:
+        description: DEV paper only - send one protected diagnostic photo or safe refusal notice if configure fails.
+        type: boolean
+        default: false
       log_lines:
         description: Number of lines per log for logs/app-logs/status output.
         required: true
@@ -32,6 +36,10 @@ on:
         required: false
         type: number
         default: 200
+      send_private_gateway_dialog_on_failure:
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -227,6 +235,19 @@ jobs:
         if: ${{ inputs.action != 'logs' && inputs.action != 'app-logs' }}
         run: python3 ops/scripts/run_gateway_ops_workflow.py
 
+      - name: Send opted-in private DEV dialog on configure failure
+        if: ${{ failure() && inputs.deploy_environment == 'dev' && inputs.action == 'configure-paper' && inputs.send_private_gateway_dialog_on_failure }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          timeout --kill-after=15s 2m gcloud compute ssh "${GCP_VM_NAME}" \
+            --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
+            --command 'if command -v scrot >/dev/null && command -v tesseract >/dev/null && command -v xprop >/dev/null && command -v xwininfo >/dev/null && command -v xdotool >/dev/null; then exit 0; fi;
+              if [ "$(df -Pm / | awk "END {print \$4}")" -lt 1024 ]; then exit 1; fi;
+              sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 75s apt-get install -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng x11-utils xdotool'
+          timeout --kill-after=15s 2m gcloud compute ssh "${GCP_VM_NAME}" \
+            --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
+            --command 'sudo -u poma python3 -' < ops/scripts/send_private_gateway_dialog.py
       - name: Notify Telegram (gateway ops result)
         if: ${{ always() }}
         uses: ./.github/actions/telegram-notify

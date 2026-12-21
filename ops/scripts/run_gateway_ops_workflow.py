@@ -18,6 +18,7 @@ HELPER_SCRIPTS = [
     "ops/scripts/diagnose_ib_gateway_runtime.py",
     "ops/scripts/wait_ib_gateway_2fa.py",
     "ops/scripts/gateway_auth_watchdog.py",
+    "ops/scripts/cold_paper_gateway_login.py",
 ]
 HELPER_ARCHIVE_NAME = "poma-gateway-helpers.tar.gz"
 NON_RETRIABLE_IBKR_MARKET_DATA_ERRORS = (
@@ -245,6 +246,7 @@ def main() -> int:
             "test -x /usr/local/bin/poma-diagnose-ibgateway && "
             "test -x /usr/local/bin/poma-wait-ibgateway-2fa && "
             "test -x /usr/local/bin/poma-gateway-auth-watchdog && "
+            "test -x /usr/local/bin/poma-cold-paper-gateway-login && "
             "systemctl cat poma-gateway-watchdog.timer >/dev/null && "
             "systemctl cat ibgateway >/dev/null"
         )
@@ -281,9 +283,12 @@ def main() -> int:
             f"sudo rm -f /tmp/{HELPER_ARCHIVE_NAME} && "
             "sudo install -m 755 /tmp/diagnose_ib_gateway_runtime.py /usr/local/bin/poma-diagnose-ibgateway && "
             "sudo install -m 755 /tmp/wait_ib_gateway_2fa.py /usr/local/bin/poma-wait-ibgateway-2fa && "
+            "sudo install -m 755 /tmp/cold_paper_gateway_login.py /usr/local/bin/poma-cold-paper-gateway-login && "
             "sudo python3 /tmp/repair_ib_gateway_runtime.py && "
-            "sudo python3 /tmp/install_ibc_config_helper.py && "
-            "sudo sh /tmp/ensure_ibgateway_service.sh && "
+            "sudo python3 /tmp/install_ibc_config_helper.py && " +
+            ("sudo env POMA_GATEWAY_DEFER_START=1 sh /tmp/ensure_ibgateway_service.sh && "
+             if deploy_environment == "dev" and action == "configure-paper"
+             else "sudo sh /tmp/ensure_ibgateway_service.sh && ") +
             "sudo install -d -m 755 /var/lib/poma && "
             f"printf '%s\n' '{revision}' | sudo tee '{sentinel}' >/dev/null"
         )
@@ -591,7 +596,17 @@ def main() -> int:
             return 1
         print("Force fresh ibgateway login after IBC configuration")
         # Fresh 2FA challenge wait is enforced for live configure only; paper skips it.
-        if timed("Restart ibgateway after IBC configuration", lambda: remote("sudo systemctl restart ibgateway", timeout=240)) != 0:
+        restart_command = "sudo systemctl restart ibgateway"
+        if deploy_environment == "dev" and mode == "paper":
+            # Plain systemctl restart can silently reuse an encrypted autorestart
+            # token. Remove only that ephemeral token after the service stops.
+            restart_command = (
+                "sudo -u poma /usr/local/bin/poma-cold-paper-gateway-login --check && "
+                "sudo systemctl stop ibgateway && "
+                "sudo -u poma /usr/local/bin/poma-cold-paper-gateway-login && "
+                "sudo systemctl start ibgateway"
+            )
+        if timed("Restart ibgateway after IBC configuration", lambda: remote(restart_command, timeout=240)) != 0:
             diagnose(
                 "gateway-restart",
                 "ibgateway service restart failed after IBC configuration.",
