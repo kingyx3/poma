@@ -7,8 +7,12 @@ on:
         description: Classify the live DEV Gateway display on the VM (no screenshot or OCR text uploaded).
         type: boolean
         default: false
+      send_private_gateway_dialog:
+        description: Send one protected focused error-dialog photo to the verified private DEV Telegram chat (explicit opt-in; never uploaded to GitHub).
+        type: boolean
+        default: false
       install_ocr_tools:
-        description: Opt in to installing scrot and Tesseract if needed for display diagnosis.
+        description: Opt in to installing scrot, Tesseract and X11 inspection tools if needed for display diagnosis.
         type: boolean
         default: false
 permissions:
@@ -21,7 +25,7 @@ jobs:
   diagnostics:
     name: DEV reconciliation and Gateway diagnostics
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     environment: dev
     env:
       DEPLOY_ENVIRONMENT: dev
@@ -41,18 +45,26 @@ jobs:
       - name: Configure GCP
         run: gcloud config set project "${GCP_PROJECT_ID}"
       - name: Install optional VM-side dialog diagnostic tools
-        if: ${{ inputs.inspect_gateway_dialog && inputs.install_ocr_tools }}
+        if: ${{ (inputs.inspect_gateway_dialog || inputs.send_private_gateway_dialog) && inputs.install_ocr_tools }}
         continue-on-error: true
         run: |
           set -euo pipefail
           timeout --kill-after=30s 5m gcloud compute ssh "${GCP_VM_NAME}" \
             --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
-            --command 'if command -v scrot >/dev/null && command -v tesseract >/dev/null; then exit 0; fi;
+            --command 'if command -v scrot >/dev/null && command -v tesseract >/dev/null && command -v xprop >/dev/null && command -v xwininfo >/dev/null; then exit 0; fi;
               if [ "$(df -Pm / | awk "END {print \$4}")" -lt 1024 ]; then
                 echo "Insufficient disk space for optional OCR tools"; exit 1; fi;
               sudo timeout --kill-after=15s 90s apt-get update &&
               sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 150s apt-get install \
-              -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng'
+              -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng x11-utils'
+      - name: Send opted-in Gateway modal to verified private DEV Telegram chat
+        if: ${{ inputs.send_private_gateway_dialog }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          timeout --kill-after=15s 3m gcloud compute ssh "${GCP_VM_NAME}" \
+            --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
+            --command 'sudo -u poma python3 -' < ops/scripts/send_private_gateway_dialog.py
       - name: Classify live Gateway dialog (VM-local, no raw images or text)
         if: ${{ inputs.inspect_gateway_dialog }}
         run: |
