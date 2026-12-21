@@ -232,19 +232,21 @@ jobs:
             --command "sudo cat /opt/poma/state/rebalance_state.json 2>/dev/null || echo '(missing)'"
 
       - name: Run Gateway operation over IAP SSH
+        id: gateway_op
         if: ${{ inputs.action != 'logs' && inputs.action != 'app-logs' }}
         run: python3 ops/scripts/run_gateway_ops_workflow.py
 
       - name: Send opted-in private DEV dialog on configure failure
-        if: ${{ failure() && inputs.deploy_environment == 'dev' && inputs.action == 'configure-paper' && inputs.send_private_gateway_dialog_on_failure }}
+        if: ${{ failure() && steps.gateway_op.outcome == 'failure' && inputs.deploy_environment == 'dev' && inputs.action == 'configure-paper' && inputs.send_private_gateway_dialog_on_failure }}
         continue-on-error: true
         run: |
           set -euo pipefail
-          timeout --kill-after=15s 2m gcloud compute ssh "${GCP_VM_NAME}" \
+          timeout --kill-after=15s 3m gcloud compute ssh "${GCP_VM_NAME}" \
             --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
             --command 'if command -v scrot >/dev/null && command -v tesseract >/dev/null && command -v xprop >/dev/null && command -v xwininfo >/dev/null && command -v xdotool >/dev/null; then exit 0; fi;
               if [ "$(df -Pm / | awk "END {print \$4}")" -lt 1024 ]; then exit 1; fi;
-              sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 75s apt-get install -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng x11-utils xdotool'
+              sudo timeout --kill-after=10s 40s apt-get update &&
+              sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 75s apt-get install -y --no-install-recommends scrot tesseract-ocr tesseract-ocr-eng x11-utils xdotool' || echo 'Optional capture tools unavailable; attempting safe Telegram notice anyway.'
           timeout --kill-after=15s 2m gcloud compute ssh "${GCP_VM_NAME}" \
             --zone "${GCP_ZONE}" --tunnel-through-iap --ssh-key-expire-after=15m --quiet \
             --command 'sudo -u poma python3 -' < ops/scripts/send_private_gateway_dialog.py

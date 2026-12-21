@@ -124,7 +124,9 @@ class PrivateGatewayDialogTests(unittest.TestCase):
 
     @patch.object(diag, "send_photo")
     @patch.object(diag, "send_notice", return_value=True)
-    @patch.object(diag, "capture_verified_dialog", side_effect=diag.DiagnosticError("focused_window_not_verified_modal"))
+    @patch.object(
+        diag, "capture_verified_dialog", side_effect=diag.DiagnosticError("focused_window_not_verified_modal"),
+    )
     @patch.object(diag, "private_chat_verified", return_value=True)
     @patch.object(diag, "read_config", return_value=("test-token", "123"))
     @patch.object(diag, "api_socket_open", return_value=False)
@@ -134,6 +136,18 @@ class PrivateGatewayDialogTests(unittest.TestCase):
         notice, photo = _mocks[-2:]
         self.assertEqual(diag.main(), 1)
         notice.assert_called_once_with("test-token", "123", "focused_window_not_verified_modal")
+        photo.assert_not_called()
+
+    @patch.object(diag, "send_photo")
+    @patch.object(diag, "send_notice", return_value=True)
+    @patch.object(diag, "private_chat_verified", return_value=True)
+    @patch.object(diag, "read_config", return_value=("test-token", "123"))
+    @patch.object(diag.shutil, "which", return_value=None)
+    @patch.object(diag.socket, "gethostname", return_value="poma-dev-free-tier")
+    def test_missing_capture_tools_still_deliver_a_notice(self, *_mocks):
+        notice, photo = _mocks[-2:]
+        self.assertEqual(diag.main(), 1)
+        notice.assert_called_once_with("test-token", "123", "dialog_tools_missing_enable_install_ocr_tools")
         photo.assert_not_called()
 
     def test_config_disallows_live_trading_and_group_chat_ids(self):

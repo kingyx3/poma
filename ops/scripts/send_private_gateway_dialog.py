@@ -260,40 +260,50 @@ def capture_verified_dialog() -> bytes:
         return photo
 
 
+def report_notice(recipient: tuple[str, str] | None, reason: str) -> None:
+    if not recipient:
+        return
+    try:
+        delivered = send_notice(*recipient, reason)
+    except Exception:  # Never expose API URLs or response bodies on notification failure.
+        delivered = False
+    print(
+        "GATEWAY_PRIVATE_DIALOG_NOTICE=" +
+        ("delivered_to_verified_private_chat" if delivered else "delivery_not_verified"),
+        flush=True,
+    )
+
+
 def main() -> int:
     verified_recipient = None
+    photo_send_started = False
     try:
         if socket.gethostname().split(".")[0] != "poma-dev-free-tier":
             raise DiagnosticError("refused_non_dev_host")
-        if not all(shutil.which(tool) for tool in ("scrot", "tesseract", "xprop", "xwininfo", "xdotool")):
-            raise DiagnosticError("dialog_tools_missing_enable_install_ocr_tools")
-        if api_socket_open():
-            raise DiagnosticError("refused_api_socket_open")
         token, chat_id = read_config()
         if not private_chat_verified(token, chat_id):
             raise DiagnosticError("telegram_destination_not_verified_private")
         verified_recipient = (token, chat_id)
+        if not all(shutil.which(tool) for tool in ("scrot", "tesseract", "xprop", "xwininfo", "xdotool")):
+            raise DiagnosticError("dialog_tools_missing_enable_install_ocr_tools")
+        if api_socket_open():
+            raise DiagnosticError("refused_api_socket_open")
         photo = capture_verified_dialog()
+        photo_send_started = True
         if not send_photo(token, chat_id, photo):
             raise DiagnosticError("telegram_delivery_not_verified")
         print("GATEWAY_PRIVATE_DIALOG=delivered_to_verified_private_chat", flush=True)
         return 0
     except DiagnosticError as exc:
         print(f"GATEWAY_PRIVATE_DIALOG={exc}", flush=True)
-        # Never retry an ambiguous sendPhoto request. When capture was refused,
-        # deliver a fixed text notice to the already verified chat instead.
-        if verified_recipient and str(exc).startswith(("focused_", "modal_", "no_", "gateway_state_")):
-            try:
-                delivered = send_notice(*verified_recipient, str(exc))
-            except DiagnosticError:
-                delivered = False
-            print(
-                "GATEWAY_PRIVATE_DIALOG_NOTICE=" +
-                ("delivered_to_verified_private_chat" if delivered else "delivery_not_verified"),
-                flush=True,
-            )
-    except Exception:  # noqa: BLE001 - do not expose an API URL, subprocess output or screenshot on failure
+        # Only one delivery attempt. A withheld photo is replaced by a fixed
+        # notice, but an ambiguous sendPhoto response is never retried.
+        if not photo_send_started:
+            report_notice(verified_recipient, str(exc))
+    except Exception:  # Never expose an API URL, screenshot, or arbitrary subprocess output.
         print("GATEWAY_PRIVATE_DIALOG=diagnostic_failed_safely", flush=True)
+        if not photo_send_started:
+            report_notice(verified_recipient, "diagnostic_failed_safely")
     return 1
 
 
