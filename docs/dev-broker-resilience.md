@@ -24,7 +24,7 @@
 
 | Status | Meaning |
 | --- | --- |
-| healthy | Authenticated watchdog, complete read-only account/server/open-order/completed-order/execution API checks, one supported Gateway build, active services, expected cron jobs, and recent successful reconciliation. |
+| healthy | Authenticated watchdog, complete non-executing what-if/quote readiness and read-only account/server/open-order/completed-order/execution API checks, one supported Gateway build, active services, expected cron jobs, and recent successful reconciliation. |
 | busy | Deployment or serialized command owns the maintenance lock; defer rather than restart. |
 | repairable_obsolete_gateway | Proven obsolete local build and no authenticated session; one existing paper recovery is authorized only by the schedule/manual opt-in. |
 | vendor_upgrade_required | A vendor version dialog/log marker exists but automatic upgrade is not safely established. Review vendor/API compatibility and change the version policy. |

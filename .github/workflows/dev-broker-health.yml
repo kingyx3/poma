@@ -33,7 +33,7 @@ jobs:
            (github.event.workflow_run.conclusion == 'failure' &&
             github.event.workflow_run.head_repository.full_name == github.repository)) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: dev
     concurrency:
       group: poma-ib-gateway-ops-dev
@@ -94,7 +94,7 @@ jobs:
           print(values[0])
           PYCODE
           )"
-          timeout --kill-after=15s 8m gcloud compute ssh "$GCP_VM_NAME" \
+          timeout --kill-after=15s 13m gcloud compute ssh "$GCP_VM_NAME" \
             --project "$GCP_PROJECT_ID" --zone "$GCP_ZONE" --tunnel-through-iap \
             --ssh-key-expire-after=15m --quiet --verbosity=error --no-user-output-enabled \
             --command "sudo python3 - --minimum $minimum" \

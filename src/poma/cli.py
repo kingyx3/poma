@@ -616,6 +616,10 @@ def ibkr_check() -> None:
     check = check_ibkr(settings)
     marker = "[green]ok[/green]" if check.ok else "[red]fail[/red]"
     console.print(f"ibkr {marker}: {check.detail}")
+    # Machine-readable fixed labels separate authenticated broker access,
+    # actual trading preview permission, and quote entitlement for GHA.
+    for name, result in check.evidence:
+        console.print(f"IBKR_CHECK_{name}={result}")
     if not check.ok:
         raise typer.Exit(code=1)
 

@@ -55,6 +55,7 @@ def test_never_repair_live_unknown_multiple_builds_or_busy():
 def test_working_session_does_not_get_restarted():
     row = repair_candidate()
     row.update(authentication="authenticated", builds=[1053], broker_audit={"status": "complete"},
+               readiness_preview={"status": "complete"},
                api_ports={"7497": True}, cron={"monitor": 1, "reconcile": 1},
                reconcile={"log_age_seconds": 120, "recent_successes": 20, "recent_failures": 0})
     assert category(row) == "healthy"
@@ -121,3 +122,14 @@ def test_broker_audit_requires_every_read_path_and_never_emits_raw_output():
     assert failed["checks"]["executions"] == "failed:unclassified"
     assert "secret" not in json.dumps(failed)
     assert health.audit_result(0, "IBKR_RECOVERY_HANDSHAKE=ok")["status"] == "failed"
+
+def test_probe_requires_what_if_and_quote_checks_and_masks_vendor_errors():
+    output = ("IBKR_CHECK_AUTH=authenticated\nIBKR_CHECK_TRADING_PREVIEW=passed\n"
+              "IBKR_CHECK_MARKET_DATA=passed\nIBKR_CHECK_REALTIME_ENTITLEMENT=no\n"
+              "Error 10089 secret-account")
+    result = health.preview_result(0, output)
+    assert result["status"] == "complete"
+    assert result["known_error_codes"] == ["10089"]
+    assert "secret-account" not in json.dumps(result)
+    assert health.preview_result(1, output.replace("passed", "failed"))["status"] == "failed"
+    assert health.preview_result(75, "")["status"] == "busy"

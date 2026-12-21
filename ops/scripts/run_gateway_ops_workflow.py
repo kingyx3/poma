@@ -26,6 +26,7 @@ HELPER_SCRIPTS = [
 HELPER_ARCHIVE_NAME = "poma-gateway-helpers.tar.gz"
 NON_RETRIABLE_IBKR_MARKET_DATA_ERRORS = (
     ("10089", "requested market data requires additional subscription"),
+    ("10089", "the required market data packages to access data via api are not subscribed"),
     ("354", "requested market data is not subscribed"),
     ("10197", "no market data during competing live session"),
 )
@@ -156,7 +157,7 @@ def build_helper_archive() -> Path:
 
 
 def classify_non_retriable_ibkr_check(output: str) -> tuple[str, str] | None:
-    lower_output = output.lower()
+    lower_output = " ".join(output.lower().split())
     # "ibkr ok:" is the check's own success verdict. IBKR error codes can still appear in the
     # same output as tolerated warnings -- a delayed-only paper session always logs 10089 while
     # the probe walks the market-data ladder before soft-passing on delayed data. A non-zero
@@ -165,7 +166,16 @@ def classify_non_retriable_ibkr_check(output: str) -> tuple[str, str] | None:
     # reported as a non-retriable IBKR account problem.
     if "ibkr ok:" in lower_output:
         return None
-    if any(code in lower_output and phrase in lower_output for code, phrase in NON_RETRIABLE_IBKR_MARKET_DATA_ERRORS):
+    # A deterministic malformed preview order is a client regression, not an
+    # authentication failure. Prefer this over tolerated delayed-data warnings.
+    if "10052" in lower_output and "invalid time in force" in lower_output:
+        return (
+            "poma ibkr-check failed because the what-if order preview was rejected (IBKR 10052: invalid time in force).",
+            "Fix the explicit time-in-force field in the client preview, run compatibility tests, then rerun Gateway configure.",
+        )
+    if "ibkr_check_market_data=passed" not in lower_output and any(
+        code in lower_output and phrase in lower_output for code, phrase in NON_RETRIABLE_IBKR_MARKET_DATA_ERRORS
+    ):
         return (
             "poma ibkr-check failed with an IBKR market-data entitlement/session error.",
             "Fix the IBKR market-data/API entitlement or close the competing live session, then rerun Gateway configure.",
@@ -447,7 +457,15 @@ def main() -> int:
             socket_budget = min(timeout_seconds, remaining)
             socket_status = wait_for_stable_api_socket(attempt, socket_budget)
             if socket_status == 0:
-                check_status, check_output = remote_capture(ibkr_check_command(mode, required), timeout=max(1, min(ibkr_check_timeout_seconds, int(hard_deadline - time.monotonic()))))
+                # Socket startup and the authenticated request ladder have separate
+                # budgets. A slow but successful login must not consume the time
+                # needed to query account, what-if, and quote endpoints.
+                check_started = time.monotonic()
+                check_status, check_output = remote_capture(
+                    ibkr_check_command(mode, required),
+                    timeout=min(ibkr_check_timeout_seconds, 300),
+                )
+                hard_deadline += time.monotonic() - check_started
                 if check_status == 0:
                     print("IBKR API handshake, trading preview, and market-data readiness check succeeded; Gateway is ready to submit orders.")
                     return 0
@@ -456,6 +474,13 @@ def main() -> int:
                     reason, next_action = non_retriable
                     print(f"ERROR: {reason} Not forcing a fresh Gateway login because the captured IBKR error is not fixed by restart.", file=sys.stderr)
                     diagnose("ibkr-check", reason, next_action)
+                    return 1
+                if check_status == 124:
+                    diagnose(
+                        "ibkr-check-timeout",
+                        "Authenticated API readiness probe exceeded its independent budget; socket is open.",
+                        "Inspect the read-only audit and resource evidence; keep the session and schedule paused until verified.",
+                    )
                     return 1
                 if restarts >= max_trading_login_restarts:
                     reason = (
@@ -749,4 +774,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -50,7 +50,10 @@ def run(args: list[str], seconds: int = 12) -> tuple[int, str]:
     try:
         p = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=seconds, check=False)
         return p.returncode, p.stdout
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.stdout or ""
+        return -1, partial.decode(errors="replace") if isinstance(partial, bytes) else partial
+    except OSError:
         return -1, ""
 
 
@@ -79,7 +82,8 @@ def builds() -> list[int]:
 def active(unit: str) -> str:
     code, out = run(["systemctl", "is-active", unit])
     status = out.strip()
-    return status if status in {"active", "inactive", "failed", "activating", "deactivating", "unknown"} else "unavailable"
+    known = {"active", "inactive", "failed", "activating", "deactivating", "unknown"}
+    return status if status in known else "unavailable"
 
 
 def tcp(host: str, port: int) -> bool:
@@ -105,9 +109,7 @@ def audit_result(code: int, output: str) -> dict:
         if key == "client" and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
             results[key] = value
         elif key in AUDIT_CHECKS:
-            if value == "ok":
-                results[key] = value
-            elif value.startswith("failed:") and value[7:] in AUDIT_ERRORS:
+            if value == "ok" or (value.startswith("failed:") and value[7:] in AUDIT_ERRORS):
                 results[key] = value
             else:
                 results[key] = "failed:unclassified"
@@ -129,6 +131,42 @@ def broker_audit() -> dict:
         return audit_result(code, out)
     finally:
         # Docker may leave the uniquely named read-only container behind on timeout.
+        run(["docker", "rm", "-f", name], 15)
+
+
+def preview_result(code: int, output: str) -> dict:
+    expected = {
+        "auth": {"authenticated", "unverified"},
+        "trading_preview": {"passed", "failed"},
+        "market_data": {"passed", "failed", "inconclusive"},
+        "realtime_entitlement": {"yes", "no"},
+    }
+    findings = {}
+    for key, value in re.findall(r"^IBKR_CHECK_([A-Z_]+)=([a-z_]+)$", output, re.M):
+        if value in expected.get(key.lower(), set()):
+            findings[key.lower()] = value
+    complete = (code == 0 and findings.get("auth") == "authenticated"
+                and findings.get("trading_preview") == "passed"
+                and findings.get("market_data") in {"passed", "inconclusive"})
+    status = "busy" if code == 75 else "complete" if complete else "failed"
+    # Fixed broker error codes only, not arbitrary broker error strings.
+    codes = [code for code in ("10052", "10089", "354", "10167", "10197", "10141")
+             if re.search(rf"\b{code}\b", output)]
+    return {"status": status, "checks": findings, "known_error_codes": codes}
+
+
+def readiness_preview() -> dict:
+    name = f"poma-dev-health-preview-{os.getpid()}"
+    # Reuse the host runtime flock so the non-executing what-if/quote canary
+    # cannot overlap a scheduled trade or the watchdog's broker health client.
+    cmd = ["sudo", "-u", "poma", "flock", "-n", "-E", "75", str(ROOT / "state/poma-runtime.lock"),
+           "docker", "compose", "--project-directory", str(ROOT),
+           "--env-file", str(ROOT / ".compose.env"), "-f", str(ROOT / "docker-compose.vm.yml"),
+           "run", "--rm", "--no-deps", "--name", name, "poma", "ibkr-check"]
+    try:
+        code, out = run(cmd, 270)
+        return preview_result(code, out)
+    finally:
         run(["docker", "rm", "-f", name], 15)
 
 
@@ -232,9 +270,10 @@ def classify(checks: dict, minimum: int) -> tuple[str, str]:
     if auth == "busy":
         return "busy", "Defer while a serialized application or maintenance command is running."
     if auth == "authenticated":
-        if checks.get("broker_audit", {}).get("status") == "busy":
-            return "busy", "Authenticated, but the broker read-only audit was deferred due to an active runtime command."
+        if any(checks.get(k, {}).get("status") == "busy" for k in ("broker_audit", "readiness_preview")):
+            return "busy", "Authenticated, but a broker API check was deferred due to an active runtime command."
         if (checks.get("broker_audit", {}).get("status") == "complete"
+                and checks.get("readiness_preview", {}).get("status") == "complete"
                 and all(checks.get("units", {}).get(unit) == "active" for unit in UNITS)
                 and checks.get("cron") == {"monitor": 1, "reconcile": 1}
                 and checks.get("reconcile", {}).get("log_age_seconds") is not None
@@ -244,22 +283,33 @@ def classify(checks: dict, minimum: int) -> tuple[str, str]:
                 and len(checks.get("builds", [])) == 1 and checks["builds"][0] >= minimum
                 and checks.get("api_ports", {}).get("7497") is True):
             return "healthy", "No repair necessary; authenticated and recent reconciliation healthy."
-        return "authenticated_but_degraded", "Inspect scheduler, reconciliation, installed version and services before changing a working session."
+        return "authenticated_but_degraded", (
+            "Inspect preview, read-only audit, scheduler, reconciliation, version and services without restarting."
+        )
     build = checks.get("builds", [])
     if (len(build) == 1 and build[0] < minimum and auth == "unavailable"
             and checks.get("api_ports", {}).get("7497") is False
             and checks.get("units", {}).get("docker") == "active"
             and checks.get("units", {}).get("poma-gateway-watchdog.timer") == "active"
-            and checks.get("resources", {}).get("disk_free_mib", 0) >= 1024
+            and checks.get("resources", {}).get("disk_free_mib", 0) >= 2048
             and any(checks.get("network", {}).values())
-            and checks.get("dialog") not in {"account_locked_or_disabled", "credentials_rejected", "competing_session",
-                                              "mobile_authentication_hint", "paper_disclaimer", "consent_or_disclaimer"}):
-        return "repairable_obsolete_gateway", "Run existing DEV configure-paper once: verified vendor upgrade, auth and readiness gates."
-    if checks.get("dialog") == "upgrade_required" or "version_retired" in checks.get("gateway", {}).get("log_findings", []):
-        return "vendor_upgrade_required", "Vendor rejected this build; update the approved build policy and verify client compatibility in CI before repair."
+            and checks.get("dialog") not in {
+                "account_locked_or_disabled", "credentials_rejected", "competing_session",
+                "mobile_authentication_hint", "paper_disclaimer", "consent_or_disclaimer",
+            }):
+        return "repairable_obsolete_gateway", (
+            "Run existing DEV configure-paper once: verified vendor upgrade, auth and readiness gates."
+        )
+    if (checks.get("dialog") == "upgrade_required"
+            or "version_retired" in checks.get("gateway", {}).get("log_findings", [])):
+        return "vendor_upgrade_required", (
+            "Vendor rejected this build; update the approved build policy and verify client compatibility in CI."
+        )
     if auth in {"probe_error", "configuration_error", "disabled", "probe_unavailable"}:
-        return "application_or_configuration", "Investigate app/Docker/configuration evidence; do not restart Gateway blindly."
-    return "broker_auth_unavailable", "Inspect dialog, network, IBC, resource and state evidence; no blind login retries or 2FA bypass."
+        return "application_or_configuration", "Investigate app/Docker/configuration; do not restart Gateway blindly."
+    return "broker_auth_unavailable", (
+        "Inspect dialog, network, IBC, resource and state evidence; no blind login retries or 2FA bypass."
+    )
 
 
 def collect(minimum: int) -> dict:
@@ -276,7 +326,9 @@ def collect(minimum: int) -> dict:
         "resources": resources, "gateway": gateway_findings,
         "api_ports": lambda: {str(p): tcp("127.0.0.1", p) for p in (7497, 4001, 4002)},
         "network": lambda: {h: tcp(h, 4001) for h in BROKER_HOSTS},
-        "clock_synchronized": lambda: run(["timedatectl", "show", "--property=NTPSynchronized", "--value"])[1].strip() == "yes",
+        "clock_synchronized": lambda: (
+            run(["timedatectl", "show", "--property=NTPSynchronized", "--value"])[1].strip() == "yes"
+        ),
     }
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         futures = {k: pool.submit(fn) for k, fn in tasks.items()}
@@ -294,6 +346,7 @@ def collect(minimum: int) -> dict:
         checks["dialog"] = dialog_category()
     if checks["authentication"] == "authenticated" and checks["api_ports"].get("7497") is True:
         checks["broker_audit"] = broker_audit()
+        checks["readiness_preview"] = readiness_preview()
     status, action = classify(checks, minimum)
     return {"status": status, "next_action": action, "checks": checks, "minimum_gateway_build": minimum}
 
@@ -305,8 +358,11 @@ def main() -> None:
     try:
         payload = collect(args.minimum)
     except Exception:
-        payload = {"status": "collector_error", "next_action": "Inspect the health workflow collection step; no repair authorized.", "checks": {}}
-    payload.update(schema_version=1, collected_at=dt.datetime.now(dt.timezone.utc).isoformat())
+        payload = {
+            "status": "collector_error", "next_action": "Inspect the health collection step; no repair authorized.",
+            "checks": {},
+        }
+    payload.update(schema_version=1, collected_at=dt.datetime.now(dt.UTC).isoformat())
     print(json.dumps(payload, sort_keys=True))
 
 

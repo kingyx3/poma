@@ -1548,6 +1548,10 @@ def _probe_trading_permissions(ib: IB, settings: Settings) -> tuple[bool, str]:
     """Verify the current session can validate orders without transmitting a live order."""
     contract = Stock(TRADING_PERMISSION_PROBE_SYMBOL, "SMART", "USD")
     order = LimitOrder("BUY", 1, TRADING_PERMISSION_PROBE_LIMIT_PRICE)
+    # Gateway >=1051 no longer accepts the client library's empty default TIF
+    # (vendor error 10052). Use the same explicit, valid DAY TIF as real limit
+    # orders. This remains a what-if preview, never an executable order.
+    order.tif = "DAY"
     order.whatIf = True
     # IBKR rejects what-if orders with transmit=False (Error 321 "What-If order should have
     # transmit flag set to TRUE"); whatIf=True already guarantees nothing is ever executed.
@@ -1558,6 +1562,10 @@ def _probe_trading_permissions(ib: IB, settings: Settings) -> tuple[bool, str]:
         state = ib.whatIfOrder(contract, order)
     except Exception as exc:  # noqa: BLE001 - return the broker's readiness reason to ops/doctor
         detail = str(exc) or exc.__class__.__name__
+        if "10052" in detail or "invalid time in force" in detail.lower():
+            return False, (
+                "IBKR what-if preview request rejected (invalid time in force); check order encoding: " + detail
+            )
         return (
             False,
             "IBKR session is connected but not trading-enabled. "
