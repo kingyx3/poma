@@ -29,6 +29,8 @@ def test_trading_permission_probe_sends_transmit_true_what_if_order() -> None:
     # guarantees the order is never executed.
     assert captured_orders[0].whatIf is True
     assert captured_orders[0].transmit is True
+    assert captured_orders[0].tif == "DAY"
+    assert captured_orders[0].account == "DU1234567"
 
 
 def test_ibkr_broker_blocks_orders_when_session_is_not_trade_enabled(
@@ -99,3 +101,14 @@ def test_refused_what_if_response_cannot_prove_trading_permission() -> None:
     ok, detail = _probe_trading_permissions(FakeIB(), make_settings(TRADING_MODE="paper"))
     assert not ok
     assert "not verified" in detail
+
+def test_gateway_1054_invalid_tif_is_not_misreported_as_authentication() -> None:
+    class FakeIB:
+        def whatIfOrder(self, _contract, order):
+            assert order.tif == "DAY"
+            raise RuntimeError("API error: 10052: Invalid time in force:Empty")
+
+    ok, detail = _probe_trading_permissions(FakeIB(), make_settings(TRADING_MODE="paper"))
+    assert not ok
+    assert "invalid time in force" in detail
+    assert "not trading-enabled" not in detail

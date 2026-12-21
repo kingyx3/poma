@@ -17,6 +17,7 @@ class Check:
     name: str
     ok: bool
     detail: str
+    evidence: tuple[tuple[str, str], ...] = ()
 
 
 def check_runtime_config(settings: Settings) -> Check:
@@ -73,14 +74,22 @@ def check_ibkr(settings: Settings) -> Check:
         f"realtime_entitlement={'yes' if result.market_data_realtime else 'no'}"
     )
     account_ok = settings.ibkr_account in result.accounts
+    evidence = (
+        ("AUTH", "authenticated" if result.connected and account_ok else "unverified"),
+        ("TRADING_PREVIEW", "passed" if result.trading_permissions_ok else "failed"),
+        ("MARKET_DATA", "passed" if result.market_data_ok else
+         "inconclusive" if result.market_data_soft_failure else "failed"),
+        ("REALTIME_ENTITLEMENT", "yes" if result.market_data_realtime else "no"),
+    )
     if not account_ok:
         return Check(
             "ibkr",
             False,
             f"configured IBKR_ACCOUNT={settings.ibkr_account} not in {result.accounts}",
+            evidence,
         )
     if not result.trading_permissions_ok:
-        return Check("ibkr", False, detail)
+        return Check("ibkr", False, detail, evidence)
     if not result.market_data_ok:
         if result.market_data_soft_failure:
             return Check(
@@ -89,10 +98,12 @@ def check_ibkr(settings: Settings) -> Check:
                 detail
                 + ", market_data_warning=inconclusive (market closed); "
                 + "execution still requires fresh quotes before orders",
+                evidence,
             )
-        return Check("ibkr", False, detail)
-    return Check("ibkr", result.connected, detail)
+        return Check("ibkr", False, detail, evidence)
+    return Check("ibkr", result.connected, detail, evidence)
 
 
 def run_checks(settings: Settings) -> list[Check]:
     return [check_runtime_config(settings), check_data_provider(settings), check_ibkr(settings)]
+
