@@ -1,5 +1,7 @@
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
@@ -77,6 +79,30 @@ class GatewayDialogTests(unittest.TestCase):
         self.assertEqual(calls[1][-1], "6")
         self.assertNotIn("-u", calls[2])
         self.assertEqual(calls[3][-1], "11")
+
+    def test_gateway_java_counts_only_its_jvm_and_omits_process_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            for number, arg, cgroup in (
+                ("123", b"ibcalpha.ibc.IbcGateway", "0::/system.slice/ibgateway.service\n"),
+                ("456", b"ibcalpha.ibc.IbcGateway", "0::/user.slice/session-1.scope\n"),
+                ("789", b"unrelated", "0::/system.slice/ibgateway.service\n"),
+            ):
+                directory = proc / number
+                directory.mkdir()
+                (directory / "cmdline").write_bytes(b"java\0" + arg + b"\0private-data\0")
+                (directory / "cgroup").write_text(cgroup)
+                (directory / "status").write_text("VmRSS:\t10240 kB\n")
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                diag.print_gateway_java_status(proc)
+            output = stream.getvalue()
+            self.assertIn("gateway_java_process_count=2", output)
+            self.assertIn("gateway_java_in_service_count=1", output)
+            self.assertIn("gateway_java_outside_service_count=1", output)
+            self.assertIn("gateway_java_rss_mib=20", output)
+            self.assertNotIn("private-data", output)
+            self.assertNotIn("session-1", output)
 
     def test_login_evidence_distinguishes_ui_events_from_config_keys(self):
         self.assertEqual(diag.login_evidence("ReloginAfterSecondFactorAuthenticationTimeout=yes"),

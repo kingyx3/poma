@@ -148,6 +148,50 @@ def print_gateway_resource_status(root: Path = Path("/sys/fs/cgroup/system.slice
         print(f"gateway_cgroup_{event}={'unknown' if not value.isdigit() else value}", flush=True)
 
 
+def print_gateway_java_status(proc_root: Path = Path("/proc")) -> None:
+    """Count actual Gateway JVMs and service membership, not shell wrappers.
+
+    Useful if a service appears healthy while an orphaned Gateway is displaying
+    a dialog. Never emit PIDs, args, paths, broker endpoints, or account data.
+    """
+    try:
+        candidates = list(proc_root.iterdir())
+    except OSError:
+        print("gateway_java_process_count=unknown", flush=True)
+        return
+    count = in_service = outside_service = unknown_service = rss_kib = known_rss = 0
+    for candidate in candidates:
+        if not candidate.name.isdigit():
+            continue
+        try:
+            args = (candidate / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if b"ibcalpha.ibc.IbcGateway" not in args:
+            continue
+        count += 1
+        try:
+            cgroup = (candidate / "cgroup").read_text()
+            if re.search(r"(?:^|/)ibgateway\.service(?:/|$)", cgroup, re.M):
+                in_service += 1
+            else:
+                outside_service += 1
+        except OSError:
+            unknown_service += 1
+        try:
+            rss = re.search(r"(?m)^VmRSS:\s*(\d+)\s+kB", (candidate / "status").read_text())
+            if rss:
+                rss_kib += int(rss.group(1))
+                known_rss += 1
+        except OSError:
+            pass
+    print(f"gateway_java_process_count={count}", flush=True)
+    print(f"gateway_java_in_service_count={in_service}", flush=True)
+    print(f"gateway_java_outside_service_count={outside_service}", flush=True)
+    print(f"gateway_java_service_unknown_count={unknown_service}", flush=True)
+    print(f"gateway_java_rss_mib={rss_kib // 1024 if known_rss == count and count else 'unknown'}", flush=True)
+
+
 def login_evidence(log_text: str) -> str:
     # Only fixed classifications leave the VM. The explicit UI events are more
     # reliable than config keys containing 'login', 'password' or '2FA'.
@@ -245,6 +289,7 @@ def main() -> int:
     print(f"vm_disk_free_mib={shutil.disk_usage('/').free // (1024 * 1024)}", flush=True)
     print(f"poma_schedule={schedule_status()}", flush=True)
     print_gateway_resource_status()
+    print_gateway_java_status()
     print_recent_login_evidence()
     builds = installed_gateway_builds()
     label = launcher_version_label()

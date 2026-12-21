@@ -122,6 +122,35 @@ class PrivateGatewayDialogTests(unittest.TestCase):
         with self.assertRaisesRegex(diag.DiagnosticError, "owner_not_verified"):
             diag.verified_modal()
 
+    @patch.object(diag, "active_window", return_value="0x123")
+    @patch.object(diag, "input_focus", return_value="0x123")
+    @patch.object(diag, "gateway_pid_verified", side_effect=[False, True])
+    @patch.object(diag, "x_output")
+    def test_verified_gateway_transient_without_ewmh_type_or_java_class_is_accepted(self, output, *_mocks):
+        output.side_effect = [
+            'WM_TRANSIENT_FOR(WINDOW): window id # 0x456\nWM_CLASS(STRING) = "Other", "Other"',
+            "_NET_WM_PID(CARDINAL) = 123",
+            "Width: 320\nHeight: 200\nMap State: IsViewable",
+        ]
+        self.assertEqual(diag.verified_modal(), diag.Modal("0x123", 320, 200))
+        self.assertEqual(output.call_args_list[1].args[0][2], "0x456")
+
+    @patch.object(diag, "active_window", return_value="0x999")
+    @patch.object(diag, "input_focus", return_value="0x123")
+    @patch.object(diag, "gateway_pid_verified", return_value=True)
+    @patch.object(diag, "x_output", return_value="WM_TRANSIENT_FOR(WINDOW): window id # 0x456")
+    def test_transient_without_matching_active_focus_is_rejected(self, *_mocks):
+        with self.assertRaisesRegex(diag.DiagnosticError, "not_verified_modal"):
+            diag.verified_modal()
+
+    @patch.object(diag, "active_window", return_value="0x123")
+    @patch.object(diag, "input_focus", return_value="0x123")
+    @patch.object(diag, "gateway_pid_verified", return_value=False)
+    @patch.object(diag, "x_output", return_value="WM_TRANSIENT_FOR(WINDOW): window id # 0x456")
+    def test_unowned_transient_is_rejected(self, *_mocks):
+        with self.assertRaisesRegex(diag.DiagnosticError, "owner_not_verified"):
+            diag.verified_modal()
+
     @patch.object(diag, "send_photo")
     @patch.object(diag, "send_notice", return_value=True)
     @patch.object(

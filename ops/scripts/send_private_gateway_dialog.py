@@ -179,25 +179,40 @@ def verified_modal() -> Modal:
     transient = referenced_window(props, "WM_TRANSIENT_FOR")
     leader = referenced_window(props, "WM_CLIENT_LEADER")
     direct_owner = gateway_pid_verified(props)
-    referenced_owner = any(
-        gateway_pid_verified(x_output(["xprop", "-id", parent, "_NET_WM_PID"]))
-        for parent in (transient, leader) if parent and parent != window_id
+    transient_owner = bool(
+        transient and transient != window_id
+        and gateway_pid_verified(x_output(["xprop", "-id", transient, "_NET_WM_PID"]))
     )
-    owner = direct_owner or referenced_owner
+    leader_owner = bool(
+        leader and leader != window_id
+        and gateway_pid_verified(x_output(["xprop", "-id", leader, "_NET_WM_PID"]))
+    )
+    owner = direct_owner or transient_owner or leader_owner
     typed_dialog = "_NET_WM_WINDOW_TYPE_DIALOG" in props or "_NET_WM_STATE_MODAL" in props
     # Java XDialogPeer can omit WM_TRANSIENT_FOR/EWMH modal metadata. Require
     # a positive Java dialog class, verified Gateway ownership and actual focus.
     java_dialog = bool(re.search(r'(?m)^WM_CLASS\(STRING\).*\bsun-awt-X11-XDialogPeer\b', props))
+    active_matches = active_window() == window_id
+    # ICCCM WM_TRANSIENT_FOR is itself a dialog/secondary-window marker.
+    # Our DEV Gateway publishes it on its untitled auth popup but omits EWMH
+    # type/state and Java XDialogPeer class. Accept that path only with two
+    # matching focus signals AND a verified Gateway owner on the window,
+    # its transient parent, or its ICCCM client leader.
+    verified_transient = bool(
+        transient and transient != window_id and active_matches and owner
+    )
     print(
         "gateway_focus_metadata="
-        f"active_matches:{active_window() == window_id},"
+        f"active_matches:{active_matches},"
         f"dialog_type:{typed_dialog},transient:{bool(transient)},"
-        f"java_dialog_peer:{java_dialog},gateway_owner:{owner}",
+        f"java_dialog_peer:{java_dialog},gateway_owner:{owner},"
+        f"direct_owner:{direct_owner},transient_owner:{transient_owner},"
+        f"leader_owner:{leader_owner},verified_transient:{verified_transient}",
         flush=True,
     )
     if not owner:
         raise DiagnosticError("focused_window_owner_not_verified_gateway")
-    if not (typed_dialog or java_dialog):
+    if not (typed_dialog or java_dialog or verified_transient):
         raise DiagnosticError("focused_window_not_verified_modal")
     info = x_output(["xwininfo", "-id", window_id])
     width = re.search(r"(?m)^\s*Width:\s*(\d+)\s*$", info)
@@ -205,6 +220,7 @@ def verified_modal() -> Modal:
     if not width or not height or "Map State: IsViewable" not in info:
         raise DiagnosticError("focused_modal_geometry_unavailable")
     w, h = int(width.group(1)), int(height.group(1))
+    print(f"gateway_focus_geometry={w}x{h}", flush=True)
     if not (100 <= w <= 1000 and 50 <= h <= 800):
         raise DiagnosticError("focused_modal_size_out_of_bounds")
     return Modal(window_id, w, h)
@@ -253,8 +269,10 @@ def capture_verified_dialog() -> bytes:
                 ["tesseract", str(path), "stdout", "-l", "eng", "--psm", psm],
                 env=DISPLAY_ENV, capture_output=True, text=True, errors="replace", timeout=20, check=False,
             )
-            if ocr.returncode != 0 or not safe_ocr_text(ocr.stdout):
-                raise DiagnosticError("modal_ocr_unreadable_or_sensitive")
+            if ocr.returncode != 0 or len(re.findall(r"\b[a-zA-Z]{2,}\b", ocr.stdout)) < 4:
+                raise DiagnosticError("modal_ocr_unreadable")
+            if not safe_ocr_text(ocr.stdout):
+                raise DiagnosticError("modal_ocr_sensitive")
         if verified_modal() != modal or api_socket_open():
             raise DiagnosticError("gateway_state_changed_before_delivery")
         return photo
