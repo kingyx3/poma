@@ -1563,7 +1563,9 @@ def _probe_trading_permissions(ib: IB, settings: Settings) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001 - return the broker's readiness reason to ops/doctor
         detail = str(exc) or exc.__class__.__name__
         if "10052" in detail or "invalid time in force" in detail.lower():
-            return False, "IBKR what-if preview request rejected (invalid time in force); check order encoding: " + detail
+            return False, (
+                "IBKR what-if preview request rejected (invalid time in force); check order encoding: " + detail
+            )
         return (
             False,
             "IBKR session is connected but not trading-enabled. "

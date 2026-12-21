@@ -261,7 +261,8 @@ def test_gateway_future_preview_validation_error_is_not_a_login_failure() -> Non
     module = _load_gateway_runner()
     reason, next_action = module.classify_non_retriable_ibkr_check(
         "ibkr fail: API error: 10052: Invalid time in force:Empty, "
-        "market_data=received delayed tick; ibkr said: error 10089 requested market data requires additional subscription"
+        "market_data=received delayed tick; ibkr said: error 10089 requested market data "
+        "requires additional subscription"
     )
     assert "invalid time in force" in reason
     assert "client preview" in next_action
