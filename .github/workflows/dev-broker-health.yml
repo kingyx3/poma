@@ -1,0 +1,231 @@
+name: DEV Broker Health and Incident Evidence
+
+on:
+  schedule:
+    # During each six-hour window, perform one independent authenticated canary.
+    - cron: '17 */6 * * *'
+  workflow_run:
+    workflows: ["Auto CI/CD", "IB Gateway Ops", "Deploy GCP e2-micro VM"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      allow_repair:
+        description: Permit one paper-only repair if a uniquely identified installed build is obsolete. Leave false for diagnosis only.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: poma-dev-broker-health
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    # workflow_run is privileged: use only the default-branch code, never check out the
+    # triggering ref/artifacts. Failed runs from other repositories are excluded.
+    if: >-
+      ${{ github.ref_name == github.event.repository.default_branch &&
+          (github.event_name != 'workflow_run' ||
+           (github.event.workflow_run.conclusion == 'failure' &&
+            github.event.workflow_run.head_repository.full_name == github.repository)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: dev
+    concurrency:
+      group: poma-ib-gateway-ops-dev
+      cancel-in-progress: false
+    outputs:
+      needs_repair: ${{ steps.report.outputs.needs_repair }}
+    env:
+      DEPLOY_ENVIRONMENT: dev
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check for concurrent deployment
+        id: deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/poma-dev-evidence"
+          # Avoid racing Terraform, a PR deploy, or an operator-initiated Gateway operation.
+          # The shared Gateway concurrency group handles the VM maintenance job itself.
+          : > "$RUNNER_TEMP/poma-active-runs"
+          for state in in_progress queued waiting; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100&status=$state" \
+              --jq '.workflow_runs[] | [.id,.name] | @tsv' >> "$RUNNER_TEMP/poma-active-runs"
+          done
+          if awk -F '\t' -v id="$GITHUB_RUN_ID" '$1 != id && ($2 == "Auto CI/CD" || $2 == "Deploy GCP e2-micro VM" || $2 == "IB Gateway Ops") { found=1 } END{exit !found}' "$RUNNER_TEMP/poma-active-runs"; then
+            echo "busy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "busy=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Resolve DEV config
+        id: config
+        if: ${{ steps.deployment.outputs.busy == 'false' }}
+        run: source ops/scripts/resolve_gcp_deploy_env.sh
+      - name: Authenticate to Google Cloud
+        id: auth
+        if: ${{ steps.deployment.outputs.busy == 'false' }}
+        uses: google-github-actions/auth@v3
+        with:
+          create_credentials_file: true
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT_EMAIL }}
+      - name: Set up gcloud
+        id: gcloud
+        if: ${{ steps.deployment.outputs.busy == 'false' }}
+        uses: google-github-actions/setup-gcloud@v3
+      - name: Read-only authenticated health and diagnostics via IAP
+        id: collect
+        if: ${{ steps.deployment.outputs.busy == 'false' }}
+        run: |
+          set -euo pipefail
+          [[ "$GCP_VM_NAME" == "poma-dev-free-tier" ]]
+          minimum="$(python3 - <<'PYCODE'
+          import ast
+          from pathlib import Path
+          tree = ast.parse(Path("ops/scripts/repair_ib_gateway_runtime.py").read_text())
+          values = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == 'MIN_GATEWAY_BUILD' for t in n.targets)]
+          assert len(values) == 1 and type(values[0]) is int and 1000 <= values[0] < 10000
+          print(values[0])
+          PYCODE
+          )"
+          timeout --kill-after=15s 13m gcloud compute ssh "$GCP_VM_NAME" \
+            --project "$GCP_PROJECT_ID" --zone "$GCP_ZONE" --tunnel-through-iap \
+            --ssh-key-expire-after=15m --quiet --verbosity=error --no-user-output-enabled \
+            --command "sudo python3 - --minimum $minimum" \
+            < ops/scripts/dev_broker_health.py > "$RUNNER_TEMP/poma-health-response"
+      - name: Observe upstream Python client release
+        id: client_version
+        if: ${{ always() }}
+        run: |
+          # An upstream release is a signal for a reviewed compatibility update,
+          # never permission to change the dependency or restart a healthy Gateway.
+          timeout 30s python3 -m pip index versions ib_async --disable-pip-version-check \
+            > "$RUNNER_TEMP/poma-ib-async-versions" 2>/dev/null || true
+      - name: Publish agent-ready incident evidence
+        id: report
+        if: ${{ always() }}
+        env:
+          DEPLOYMENT_BUSY: ${{ steps.deployment.outputs.busy }}
+          CHECK_DEPLOYMENT: ${{ steps.deployment.outcome }}
+          CHECK_CONFIG: ${{ steps.config.outcome }}
+          CHECK_AUTH: ${{ steps.auth.outcome }}
+          CHECK_GCLOUD: ${{ steps.gcloud.outcome }}
+          CHECK_COLLECT: ${{ steps.collect.outcome }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          ALLOW_REPAIR: ${{ github.event_name == 'schedule' || inputs.allow_repair }}
+        run: |
+          export EVIDENCE_DIR="$RUNNER_TEMP/poma-dev-evidence"
+          mkdir -p "$EVIDENCE_DIR"
+          python3 - <<'PYCODE'
+          import json, os, re
+          from pathlib import Path
+          env = os.environ
+          stages = {k.lower(): env.get("CHECK_" + k, "unknown") for k in ("DEPLOYMENT", "CONFIG", "AUTH", "GCLOUD", "COLLECT")}
+          known = {"healthy", "busy", "unsafe_configuration", "authenticated_but_degraded", "repairable_obsolete_gateway",
+                   "vendor_upgrade_required", "application_or_configuration", "broker_auth_unavailable", "collector_error"}
+          if env.get("DEPLOYMENT_BUSY") == "true":
+              report = {"status": "busy", "next_action": "An active deploy or Gateway operation owns maintenance; defer.", "checks": {}}
+          elif stages["collect"] == "success":
+              try:
+                  # Only the JSON object emitted by our checked-in collector is accepted;
+                  # no SSH banners, raw remote logs, or exception output are published.
+                  lines = Path(env["RUNNER_TEMP"], "poma-health-response").read_text().splitlines()
+                  report = json.loads(lines[-1])
+                  assert report["schema_version"] == 1 and report["status"] in known
+                  assert isinstance(report["checks"], dict)
+              except (OSError, ValueError, IndexError, KeyError, AssertionError):
+                  report = {"status": "collector_error", "next_action": "Health collector response missing or invalid; inspect IAP and collector step.", "checks": {}}
+          else:
+              report = {"status": "gha_or_iap_failure", "next_action": "Inspect failed workflow stage (deployment check, GCP config, WIF, gcloud, or IAP SSH).", "checks": {}}
+          repair = (report["status"] == "repairable_obsolete_gateway"
+                    and report["checks"].get("paper_guard") is True and env.get("ALLOW_REPAIR") == "true"
+                    and stages["collect"] == "success")
+          report.update(schema_version=1, repository=env["GITHUB_REPOSITORY"], commit=env["GITHUB_SHA"],
+                        workflow_run=f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}',
+                        run_attempt=env["GITHUB_RUN_ATTEMPT"], workflow_stages=stages,
+                        repair_authorized=repair, environment="dev")
+          if env.get("SOURCE_RUN_ID", "").isdigit():
+              report["triggering_run"] = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["SOURCE_RUN_ID"]}'
+          try:
+              current = re.search(r"(?m)^ib_async==(\d+\.\d+\.\d+)$", Path("constraints.txt").read_text())
+              latest = re.search(r"(?mi)^ib[_-]async\s*\((\d+\.\d+\.\d+)\)$", Path(env["RUNNER_TEMP"], "poma-ib-async-versions").read_text())
+              # Keep both versions even when the upstream check is unavailable.
+              report["client_release_watch"] = {
+                  "pinned": current.group(1) if current else None,
+                  "latest_observed": latest.group(1) if latest else None,
+              }
+          except OSError:
+              report["client_release_watch"] = {"status": "unavailable"}
+          output = json.dumps(report, indent=2, sort_keys=True)
+          Path(env["EVIDENCE_DIR"], "poma-dev-health.json").write_text(output + "\n")
+          print(output)
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## DEV broker incident evidence\n\nStatus: **" + report["status"] + "**\n\n"
+                      + report["next_action"] + "\n\nDownload poma-dev-health for the full JSON.\n")
+          with open(env["GITHUB_OUTPUT"], "a") as f:
+              f.write("needs_repair=" + str(repair).lower() + "\nstatus=" + report["status"] + "\n")
+          PYCODE
+      - name: Notify Telegram when attention or repair is needed
+        id: telegram
+        if: ${{ always() && steps.report.outputs.status != 'healthy' && steps.report.outputs.status != 'busy' }}
+        uses: ./.github/actions/telegram-notify
+        with:
+          bot_token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          chat_id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          message: >-
+            POMA DEV health: ${{ steps.report.outputs.status }}.
+            Repair authorized: ${{ steps.report.outputs.needs_repair }}.
+            One-step evidence: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      - name: Record notification delivery
+        if: ${{ always() }}
+        env:
+          DELIVERY: ${{ steps.telegram.outputs.delivery }}
+          DELIVERY_STEP: ${{ steps.telegram.outcome }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          file = Path(os.environ["RUNNER_TEMP"], "poma-dev-evidence", "poma-dev-health.json")
+          report = json.loads(file.read_text())
+          delivery = os.environ.get("DELIVERY", "")
+          known = {"confirmed", "not_verified", "failed_safely", "not_configured"}
+          report["telegram_delivery"] = delivery if delivery in known else (
+              "not_needed" if os.environ.get("DELIVERY_STEP") == "skipped" else "unverified")
+          file.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+          if report["telegram_delivery"] not in {"confirmed", "not_needed"}:
+              print("::warning::Telegram delivery not verified; incident artifact remains available.")
+          PYCODE
+      - name: Upload incident evidence even on failure
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: poma-dev-health
+          path: ${{ runner.temp }}/poma-dev-evidence/poma-dev-health.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: Set actionable job result
+        if: ${{ always() }}
+        env:
+          STATUS: ${{ steps.report.outputs.status }}
+          REPAIR: ${{ steps.report.outputs.needs_repair }}
+        run: |
+          case "$STATUS:$REPAIR" in
+            healthy:*|busy:*|repairable_obsolete_gateway:true) exit 0 ;;
+            *) echo "::error::DEV broker health requires attention. See poma-dev-health artifact."; exit 1 ;;
+          esac
+  repair:
+    needs: inspect
+    if: ${{ needs.inspect.outputs.needs_repair == 'true' }}
+    uses: ./.github/workflows/ib-gateway-ops.yml
+    with:
+      deploy_environment: dev
+      action: configure-paper
+      # Diagnostics stay fixed-label by default; saveable modal photos are manual opt-in.
+      send_private_gateway_dialog_on_failure: false
+    secrets: inherit
