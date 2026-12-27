@@ -63,7 +63,8 @@ jobs:
       - name: Check host script syntax
         run: python -m compileall -q ops/scripts
       - name: Test broker health collector on host Python
-        run: python -m pytest -o addopts= tests/test_dev_broker_health.py
+        # The app's conftest imports Python 3.11+ modules and app dependencies.
+        run: python -m pytest --noconftest -o addopts= tests/test_dev_broker_health.py
 
   terraform:
     runs-on: ubuntu-latest
