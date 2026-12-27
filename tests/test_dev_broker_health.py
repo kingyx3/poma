@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
+import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ops.scripts import dev_broker_health as health
@@ -133,3 +136,32 @@ def test_probe_requires_what_if_and_quote_checks_and_masks_vendor_errors():
     assert "secret-account" not in json.dumps(result)
     assert health.preview_result(1, output.replace("passed", "failed"))["status"] == "failed"
     assert health.preview_result(75, "")["status"] == "busy"
+
+
+def test_main_emits_timestamped_evidence_without_datetime_utc(monkeypatch, capsys):
+    # The VM uses Python 3.10, where datetime.UTC does not exist.
+    monkeypatch.setattr(health, "dt", SimpleNamespace(datetime=dt.datetime, timezone=dt.timezone))
+    monkeypatch.setattr(sys, "argv", ["dev_broker_health.py", "--minimum", "1051"])
+    payload = {"status": "healthy", "checks": {"paper_guard": True}, "next_action": "No repair"}
+    with patch.object(health, "collect", return_value=payload) as collect:
+        health.main()
+    collect.assert_called_once_with(1051)
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "healthy"
+    assert report["checks"] == {"paper_guard": True}
+    assert report["schema_version"] == 1
+    assert dt.datetime.fromisoformat(report["collected_at"]).utcoffset() == dt.timedelta(0)
+
+
+def test_main_emits_safe_collector_error_without_datetime_utc(monkeypatch, capsys):
+    monkeypatch.setattr(health, "dt", SimpleNamespace(datetime=dt.datetime, timezone=dt.timezone))
+    monkeypatch.setattr(sys, "argv", ["dev_broker_health.py", "--minimum", "1051"])
+    with patch.object(health, "collect", side_effect=RuntimeError("private_account_secret")):
+        health.main()
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert report["status"] == "collector_error"
+    assert report["checks"] == {}
+    assert report["schema_version"] == 1
+    assert dt.datetime.fromisoformat(report["collected_at"]).utcoffset() == dt.timedelta(0)
+    assert "private_account_secret" not in output
