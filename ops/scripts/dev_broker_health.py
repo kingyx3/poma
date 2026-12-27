@@ -362,7 +362,9 @@ def main() -> None:
             "status": "collector_error", "next_action": "Inspect the health collection step; no repair authorized.",
             "checks": {},
         }
-    payload.update(schema_version=1, collected_at=dt.datetime.now(dt.UTC).isoformat())
+    # This runs on the Ubuntu 22.04 VM's system Python 3.10, not the app container.
+    collected_at = dt.datetime.now(dt.timezone.utc).isoformat()  # noqa: UP017
+    payload.update(schema_version=1, collected_at=collected_at)
     print(json.dumps(payload, sort_keys=True))
 
 

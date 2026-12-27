@@ -49,6 +49,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  host-python:
+    # The remote DEV health collector runs with /usr/bin/python3 on Ubuntu 22.04
+    # (3.10), not the Python 3.11+ application container. Test it independently.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Install host test runner (no application dependencies)
+        run: python -m pip install 'pytest>=8.2.2,<9'
+      - name: Check host script syntax
+        run: python -m compileall -q ops/scripts
+      - name: Test broker health collector on host Python
+        # The app's conftest imports Python 3.11+ modules and app dependencies.
+        run: python -m pytest --noconftest -o addopts= tests/test_dev_broker_health.py
+
   terraform:
     runs-on: ubuntu-latest
     strategy:
